@@ -1,0 +1,210 @@
+<view class="menu-page">
+  <!-- 顶部：食堂切换 + 餐次 -->
+  <view class="head">
+    <picker mode="selector" range="{{canteenNames}}" value="{{canteenIdx}}" bindchange="onCanteen">
+      <view class="canteen">
+        <image class="icon" src="/assets/icons/store-on.svg" mode="aspectFit" />
+        <text class="name">{{canteenName}}</text>
+        <image class="icon-sm arrow" src="/assets/icons/chevronDown.svg" mode="aspectFit" />
+      </view>
+    </picker>
+    <view class="seg" wx:if="{{mealTabs.length}}">
+      <view
+        class="seg-item {{item.active ? 'active' : ''}}"
+        wx:for="{{mealTabs}}"
+        wx:key="type"
+        data-type="{{item.type}}"
+        bindtap="onMeal"
+      >{{item.label}}</view>
+    </view>
+  </view>
+
+  <!-- 进行中订单：取餐码前置 -->
+  <view class="active-order" wx:if="{{activeOrder}}" bindtap="goActiveOrder">
+    <view class="ao-main">
+      <view class="ao-top">
+        <text class="badge badge-{{activeOrder.statusCls}}">{{activeOrder.statusLabel}}</text>
+        <text class="ao-slot">{{activeOrder.slot}}</text>
+      </view>
+      <view class="ao-code" wx:if="{{!activeOrder.unpaid}}">{{activeOrder.code}}</view>
+      <view class="ao-tip" wx:else>{{activeOrder.notice}}</view>
+      <view class="ao-window" wx:if="{{!activeOrder.unpaid}}">取餐窗口 {{activeOrder.window}}</view>
+    </view>
+    <view class="ao-btn">{{activeOrder.unpaid ? '去支付' : '取餐码'}}</view>
+  </view>
+
+  <!-- 主体：左栏档口 + 右栏菜品 -->
+  <view class="body" wx:if="{{!loading && block}}">
+    <scroll-view class="rail" scroll-y>
+      <view
+        class="rail-item {{item.id === activeRail ? 'active' : ''}}"
+        wx:for="{{block.stalls}}"
+        wx:key="id"
+        data-id="{{item.id}}"
+        bindtap="onRail"
+      >
+        <text class="rname">{{item.name}}</text>
+        <text class="rcount">{{item.count}} 道</text>
+      </view>
+    </scroll-view>
+
+    <scroll-view class="main" scroll-y scroll-into-view="{{scrollTarget}}" scroll-with-animation>
+      <view class="menu-hero">
+        <view class="mh-top">
+          <view>
+            <view class="mh-title">{{block.statusLabel}} · {{block.mealLabel}}</view>
+            <view class="mh-meta">{{block.serveDate}} · {{block.stallCount}} 个档口 {{block.dishCount}} 道菜<text wx:if="{{block.wait}}"> · 预计等待 {{block.wait}} 分钟</text></view>
+          </view>
+          <view class="cutoff">
+            <text class="lbl">{{block.closed ? '当前状态' : '截单时间'}}</text>
+            <text class="val">{{block.closed ? block.statusLabel : block.cutoffTime}}</text>
+            <text class="left" wx:if="{{!block.closed}}">距截单 {{block.cutoffLeft}}</text>
+          </view>
+        </view>
+      </view>
+
+      <view class="notice red slot-notice" wx:if="{{block.closed}}">
+        当前菜单{{block.statusLabel}}，截单后仍可查看菜单但不能继续下单。请选择其他餐次或等待管理员发布新菜单。
+      </view>
+
+      <view class="slot-box">
+        <view class="slot-label">① 选择取餐时段<text class="tiny muted">（每个时段容量有限）</text></view>
+        <scroll-view class="slot-scroll" scroll-x enable-flex>
+          <view
+            class="slot-chip {{item.active ? 'active' : ''}} {{item.low ? 'low' : ''}} {{item.enabled ? '' : 'off'}}"
+            wx:for="{{block.slots}}"
+            wx:key="value"
+            data-value="{{item.value}}"
+            bindtap="onSlot"
+          >
+            <text class="t">{{item.value}}</text>
+            <text class="s">{{item.text}}</text>
+          </view>
+        </scroll-view>
+      </view>
+
+      <block wx:for="{{block.stalls}}" wx:key="id">
+        <view class="stall-head" id="stall-{{item.id}}" data-stall="{{item.id}}">
+          <text class="sname">{{item.name}}</text>
+          <text class="smeta">出餐 {{item.capacity}} 份/小时 · {{item.count}} 道菜</text>
+        </view>
+
+        <view
+          class="dish {{dish.soldout ? 'soldout' : ''}}"
+          wx:for="{{item.items}}"
+          wx:for-item="dish"
+          wx:key="dishId"
+          data-id="{{dish.dishId}}"
+          bindtap="onDish"
+        >
+          <view class="thumb {{dish.catCls}}">
+            <image class="thumb-img" wx:if="{{dish.image}}" src="{{dish.image}}" mode="aspectFill" />
+            <image class="thumb-glyph" wx:else src="{{dish.thumb}}" mode="aspectFit" />
+            <text class="corner" wx:if="{{dish.soldout}}">已售罄</text>
+          </view>
+          <view class="info">
+            <view class="dname">{{dish.name}}</view>
+            <view class="dtags" wx:if="{{dish.tags.length || dish.allergens.length}}">
+              <text class="tag" wx:for="{{dish.tags}}" wx:key="*this">{{item}}</text>
+              <text class="tag warn" wx:if="{{dish.allergens.length}}">含过敏原</text>
+            </view>
+            <view class="dmeta">
+              <text class="hot" wx:if="{{dish.ordered > 0}}">已订 {{dish.ordered}} 份</text>
+              <text class="{{dish.low ? 'low' : ''}}">{{dish.soldout ? '本餐次已售罄' : '剩 ' + dish.remaining + ' 份'}}</text>
+              <text wx:if="{{dish.wait}}">约 {{dish.wait}} 分钟</text>
+              <text wx:if="{{dish.kcal}}">{{dish.kcal}} kcal</text>
+            </view>
+            <view class="dfoot">
+              <view class="price"><text class="yen">¥</text>{{dish.priceText}}</view>
+              <view class="stepper" wx:if="{{!dish.soldout && !block.closed}}" catchtap="noop">
+                <view class="step-btn minus" wx:if="{{dish.qty > 0}}" data-id="{{dish.dishId}}" catchtap="onMinus">−</view>
+                <text class="num" wx:if="{{dish.qty > 0}}">{{dish.qty}}</text>
+                <view class="step-btn {{dish.qty >= dish.max ? 'disabled' : ''}}" data-id="{{dish.dishId}}" catchtap="onPlus">+</view>
+              </view>
+              <text class="badge badge-gray" wx:elif="{{dish.soldout}}">不可选</text>
+            </view>
+          </view>
+        </view>
+      </block>
+
+      <view class="main-foot">已经到底了</view>
+    </scroll-view>
+  </view>
+
+  <!-- 骨架屏 -->
+  <view class="body" wx:elif="{{loading}}">
+    <view class="rail">
+      <view class="skeleton" style="height: 72rpx; margin: 16rpx"></view>
+      <view class="skeleton" style="height: 72rpx; margin: 16rpx"></view>
+      <view class="skeleton" style="height: 72rpx; margin: 16rpx"></view>
+    </view>
+    <view class="main">
+      <view class="skeleton" style="height: 160rpx; margin: 24rpx"></view>
+      <view class="skeleton" style="height: 180rpx; margin: 24rpx"></view>
+      <view class="skeleton" style="height: 180rpx; margin: 24rpx"></view>
+    </view>
+  </view>
+
+  <!-- 今天没有可预订的菜单 -->
+  <view class="body" wx:elif="{{empty}}">
+    <view class="body-center">
+      <empty
+        name="inbox"
+        title="暂时没有可预订的菜单"
+        sub="菜单由食堂管理员编排发布后才会出现在这里。"
+        action="刷新菜单"
+        bindaction="reload"
+      ></empty>
+    </view>
+  </view>
+
+  <!-- 加载失败 -->
+  <view class="body" wx:else>
+    <view class="body-center">
+      <empty name="alert" title="菜单加载失败" sub="{{error}}" action="重新加载" bindaction="reload"></empty>
+    </view>
+  </view>
+
+  <!-- 吸底购物车条 -->
+  <view class="cartbar" wx:if="{{block}}">
+    <view class="cb">
+      <view class="cb-bag" bindtap="openSheet">
+        <image class="cb-icon" src="/assets/icons/cart-w.svg" mode="aspectFit" />
+        <text class="cb-count" wx:if="{{cartCount > 0}}">{{cartCount}}</text>
+      </view>
+      <view class="cb-info" bindtap="openSheet">
+        <view class="cb-amt"><text class="yen">¥</text>{{cartTotal}}</view>
+        <view class="cb-sub">{{cartCount ? cartCount + ' 份 · ' + slot : '还没有选菜'}}</view>
+      </view>
+      <view class="cb-btn {{cartCount && !block.closed ? '' : 'disabled'}}" bindtap="onCheckout">去结算</view>
+    </view>
+  </view>
+
+  <!-- 购物车清单 -->
+  <sheet show="{{sheetShow}}" title="② 已选菜品" bindclose="closeSheet">
+    <view class="cart-clear" bindtap="clearCart">清空</view>
+    <view class="cart-item" wx:for="{{cartItems}}" wx:key="dishId">
+      <view class="ci-info">
+        <text class="ci-name">{{item.name}}</text>
+        <text class="ci-sub">{{item.stallName}} · ¥{{item.priceText}}</text>
+      </view>
+      <view class="stepper">
+        <view class="step-btn minus" data-id="{{item.dishId}}" bindtap="onMinus">−</view>
+        <text class="num">{{item.qty}}</text>
+        <view class="step-btn" data-id="{{item.dishId}}" bindtap="onPlus">+</view>
+      </view>
+    </view>
+    <view class="cart-note">
+      <text class="label">口味备注（选填）</text>
+      <textarea class="textarea" maxlength="128" placeholder="例如：少辣、不要香菜" value="{{note}}" bindinput="onNote"></textarea>
+    </view>
+    <view class="cart-tip">③ 下单后 15 分钟内完成支付；未支付订单自动关闭并释放份数。截单后不可退改。</view>
+    <view slot="footer" class="cart-foot">
+      <view class="cf-total">
+        <text class="cf-label">合计</text>
+        <text class="cf-amt">¥{{cartTotal}}</text>
+      </view>
+      <view class="btn btn-lg" bindtap="onCheckout">提交订单</view>
+    </view>
+  </sheet>
+</view>

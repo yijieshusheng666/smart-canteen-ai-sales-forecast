@@ -1,0 +1,85 @@
+<view class="pay" wx:if="{{!loading}}">
+  <!-- 待支付 -->
+  <block wx:if="{{!success}}">
+    <view class="card order-card">
+      <view class="oc-top">
+        <text class="badge badge-amber">订单已创建</text>
+        <text class="oc-no">{{order.orderNo}}</text>
+      </view>
+      <view class="oc-amt">
+        <text class="lbl">应付金额</text>
+        <text class="amt">¥{{order.amount}}</text>
+      </view>
+      <view class="oc-items">
+        <text wx:for="{{order.items}}" wx:key="name">{{item.name}} × {{item.qty}}</text>
+      </view>
+      <view class="oc-meta">取餐时段 {{order.serveDate}} {{order.slot}} · 请于 <text class="mono countdown">{{countdown}}</text> 内支付</view>
+    </view>
+
+    <view class="section-title">选择支付方式</view>
+    <view class="card channels">
+      <view
+        class="channel {{paying === item.code ? 'paying' : ''}}"
+        wx:for="{{channels}}"
+        wx:key="code"
+        data-code="{{item.code}}"
+        bindtap="onPay"
+      >
+        <view class="glyph">{{item.glyph}}</view>
+        <view class="cinfo">
+          <text class="cname">{{item.name}}</text>
+          <text class="cdesc">{{item.desc}}</text>
+        </view>
+        <text class="cstate" wx:if="{{paying === item.code}}">支付中…</text>
+        <image class="arrow" wx:else src="/assets/icons/chevronRight.svg" mode="aspectFit" />
+      </view>
+    </view>
+
+    <view class="tip">演示环境：支付成功后系统自动模拟渠道异步回调，完成订单状态变更并生成取餐码。</view>
+    <view class="btn btn-ghost btn-block" bindtap="later">稍后支付</view>
+  </block>
+
+  <!-- 支付成功 · 取餐码 -->
+  <block wx:else>
+    <view class="card success">
+      <text class="badge badge-green big">支付成功 · {{order.statusLabel}}</text>
+      <text class="s-tip">请按取餐时段到档口出示取餐码</text>
+      <text class="s-code">{{order.code || '—'}}</text>
+      <image class="s-qr" wx:if="{{order.qr}}" src="{{order.qr}}" mode="aspectFit" />
+      <text class="s-qr-tip" wx:if="{{order.qr}}">扫码核销</text>
+
+      <view class="s-info">
+        <view class="row">
+          <text class="lbl">取餐时段</text>
+          <text>{{order.serveDate}} {{order.slot}}</text>
+        </view>
+        <view class="row">
+          <text class="lbl">取餐窗口</text>
+          <text>{{order.windows}}</text>
+        </view>
+        <view class="row">
+          <text class="lbl">订单号</text>
+          <text>{{order.orderNo}}</text>
+        </view>
+        <view class="s-notice" wx:if="{{order.notice}}">{{order.notice}}</view>
+      </view>
+
+      <view class="s-actions">
+        <view class="btn btn-ghost" bindtap="goOrders">查看我的订单</view>
+        <view class="btn" bindtap="goMenu">继续点餐</view>
+      </view>
+    </view>
+  </block>
+</view>
+
+<view class="pay loading" wx:elif="{{loading}}">
+  <view class="skeleton" style="height: 320rpx"></view>
+  <view class="skeleton mt-3" style="height: 360rpx"></view>
+</view>
+
+<view class="pay" wx:else>
+  <view class="card empty-card">
+    <text class="muted">{{error}}</text>
+    <view class="btn btn-ghost btn-sm" bindtap="retry">重新加载</view>
+  </view>
+</view>

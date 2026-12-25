@@ -1,0 +1,141 @@
+<view class="board">
+  <picker mode="selector" range="{{menuLabels}}" value="{{menuIdx}}" bindchange="onMenu" wx:if="{{menuLabels.length}}">
+    <view class="menu-pick">
+      <view class="mp-main">
+        <text class="mp-title">{{menu.serveDate}} · {{menu.meal}}</text>
+        <text class="mp-sub">截单 {{menu.cutoff}}</text>
+      </view>
+      <text class="badge badge-{{menu.statusCls}}">{{menu.statusLabel}}</text>
+      <image class="arrow" src="/assets/icons/chevronDown.svg" mode="aspectFit" />
+    </view>
+  </picker>
+
+  <view class="summary" wx:if="{{summary}}">
+    <view class="stat">
+      <text class="l">计划总份数</text>
+      <text class="v">{{summary.planned}}<text class="u">份</text></text>
+      <text class="f">{{summary.dishCount}} 道菜</text>
+    </view>
+    <view class="stat">
+      <text class="l">已确认</text>
+      <text class="v">{{summary.confirmed}}<text class="u">/ {{summary.dishCount}} 道</text></text>
+      <text class="f">未确认的菜品不生成领料单</text>
+    </view>
+    <view class="stat">
+      <text class="l">当前剩余</text>
+      <text class="v">{{summary.remaining}}<text class="u">份</text></text>
+      <text class="f">售罄或临期菜品排最前</text>
+    </view>
+    <view class="stat">
+      <text class="l">整体完成度</text>
+      <text class="v">{{summary.overall}}<text class="u">%</text></text>
+      <view class="meter {{summary.meterCls}}"><view class="fill" style="width: {{summary.overall}}%"></view></view>
+    </view>
+  </view>
+
+  <view class="card" wx:if="{{loading}}">
+    <view class="card-body">
+      <view class="skeleton" style="height: 200rpx"></view>
+      <view class="skeleton mt-3" style="height: 200rpx"></view>
+    </view>
+  </view>
+
+  <view class="card" wx:elif="{{menu}}">
+    <view class="card-head">
+      <text class="title">备餐单</text>
+      <text class="spacer"></text>
+      <view class="btn btn-sm" wx:if="{{menu.canServe}}" bindtap="onServe">开餐上架</view>
+      <text class="badge badge-green" wx:elif="{{menu.serving}}">已开餐</text>
+    </view>
+    <view class="card-body flush">
+      <view class="prep-card {{item.state}}" wx:for="{{rows}}" wx:key="key">
+        <view class="pc-head">
+          <view class="col">
+            <text class="pc-name">{{item.dishName}}</text>
+            <text class="pc-stall">{{item.stallName}} · 确认 {{item.confirmed}}</text>
+          </view>
+          <text class="badge badge-{{item.statusCls}}">{{item.statusLabel}}</text>
+        </view>
+
+        <view class="pc-nums">
+          <view class="pc-num">
+            <text class="v">{{item.planned}}</text>
+            <text class="l">计划</text>
+          </view>
+          <view class="pc-num">
+            <text class="v">{{item.done}}</text>
+            <text class="l">已出</text>
+          </view>
+          <view class="pc-num">
+            <text class="v">{{item.remaining}}</text>
+            <text class="l">剩余</text>
+          </view>
+        </view>
+
+        <view class="meter {{item.meterCls}}"><view class="fill" style="width: {{item.pct}}%"></view></view>
+
+        <view class="pc-foot">
+          <text class="pc-pct">完成度 {{item.pct}}%</text>
+          <view class="pc-actions" wx:if="{{item.itemId}}">
+            <view
+              class="btn btn-ghost btn-sm"
+              data-id="{{item.itemId}}"
+              data-status="{{item.soldout ? 'SELLING' : 'SOLD_OUT'}}"
+              bindtap="onStatus"
+            >{{item.soldout ? '恢复可售' : '登记售罄'}}</view>
+            <view class="btn btn-ghost btn-sm" data-id="{{item.itemId}}" data-name="{{item.dishName}}" bindtap="openWaste">剩餐登记</view>
+          </view>
+        </view>
+      </view>
+
+      <empty
+        wx:if="{{!rows.length}}"
+        name="board"
+        title="尚无备餐计划"
+        sub="食堂管理员生成并确认预测结果后，这里会出现按档口汇总的备餐单。"
+      ></empty>
+    </view>
+  </view>
+
+  <view class="card mt-3" wx:if="{{materials.length || noRecipe.length}}">
+    <view class="card-head"><text class="title">原料需求（按配方展开）</text></view>
+    <view class="card-body flush">
+      <view class="mat" wx:for="{{materials}}" wx:key="name">
+        <text class="mname">{{item.name}}</text>
+        <text class="mqty">需 {{item.required}}</text>
+        <text class="mstock">存 {{item.stock}}</text>
+        <text class="badge badge-red" wx:if="{{item.shortage > 0}}">缺 {{item.shortage}}</text>
+      </view>
+      <view class="recipe-missing" wx:if="{{noRecipe.length}}">
+        <text class="tiny muted">以下菜品尚未维护配方：</text>
+        <text class="tag" wx:for="{{noRecipe}}" wx:key="*this">{{item}}</text>
+      </view>
+    </view>
+  </view>
+
+  <view class="tips">
+    <text>· 菜品售罄后点击「登记售罄」，前台将实时置灰，无法继续下单。</text>
+    <text>· 开餐上架后，已支付订单会自动转为「待取餐」并显示取餐窗口。</text>
+    <text>· 收餐后登记各菜品剩余份数与重量，日报剩餐率即时更新。</text>
+  </view>
+</view>
+
+<empty wx:if="{{!loading && !error && !menuLabels.length}}" name="inbox" title="暂无菜单" sub="等待食堂管理员发布菜单。"></empty>
+
+<empty wx:if="{{!loading && error}}" name="alert" title="加载失败" sub="{{error}}" action="重新加载" bindaction="load"></empty>
+
+<sheet show="{{sheetShow}}" title="剩餐登记 · {{wasteName}}" bindclose="closeWaste">
+  <view class="field">
+    <text class="label">剩余份数</text>
+    <input class="input" type="number" value="{{wasteQty}}" bindinput="onWasteQty" />
+  </view>
+  <view class="field">
+    <text class="label">剩余重量（kg）</text>
+    <input class="input" type="digit" value="{{wasteWeight}}" bindinput="onWasteWeight" />
+  </view>
+  <view class="sheet-tip">日报将以「剩余份数 ÷（销量 + 剩余份数）」计算剩餐率。</view>
+  <view slot="footer" class="sheet-actions">
+    <view class="btn btn-ghost" bindtap="closeWaste">取消</view>
+    <view class="btn" bindtap="submitWaste">保存</view>
+  </view>
+</sheet>

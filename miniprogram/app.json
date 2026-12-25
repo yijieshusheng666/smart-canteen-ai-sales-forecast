@@ -1,0 +1,38 @@
+{
+  "pages": [
+    "pages/login/index",
+    "pages/menu/index",
+    "pages/orders/index",
+    "pages/prep/board",
+    "pages/prep/verify",
+    "pages/mine/index",
+    "pages/dish/detail",
+    "pages/pay/index",
+    "pages/order/detail",
+    "pages/review/index"
+  ],
+  "window": {
+    "backgroundTextStyle": "dark",
+    "navigationBarBackgroundColor": "#ffffff",
+    "navigationBarTitleText": "智膳",
+    "navigationBarTextStyle": "black",
+    "backgroundColor": "#fbfaf6"
+  },
+  "tabBar": {
+    "custom": true,
+    "color": "#6e6860",
+    "selectedColor": "#c94a17",
+    "backgroundColor": "#ffffff",
+    "borderStyle": "black",
+    "list": [
+      { "pagePath": "pages/menu/index", "text": "点餐" },
+      { "pagePath": "pages/orders/index", "text": "订单" },
+      { "pagePath": "pages/prep/board", "text": "备餐" },
+      { "pagePath": "pages/prep/verify", "text": "核销" },
+      { "pagePath": "pages/mine/index", "text": "我的" }
+    ]
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json",
+  "lazyCodeLoading": "requiredComponents"
+}

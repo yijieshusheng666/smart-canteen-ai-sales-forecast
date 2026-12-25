@@ -1,0 +1,60 @@
+.detail { min-height: 100vh; padding: 24rpx 24rpx 60rpx; }
+.detail .card { margin-bottom: 24rpx; }
+
+.status-card { padding: 32rpx; }
+.sc-top { display: flex; flex-direction: column; align-items: flex-start; gap: 12rpx; }
+.badge.big { height: 52rpx; padding: 0 20rpx; font-size: 24rpx; border-radius: 26rpx; }
+.sc-notice { font-size: 26rpx; color: var(--ink-700); line-height: 1.6; }
+
+.code-card { padding: 40rpx 32rpx; text-align: center; }
+.cc-label { display: block; font-size: 24rpx; color: var(--ink-500); }
+.cc-code {
+  display: block;
+  margin-top: 12rpx;
+  font-size: 84rpx;
+  font-weight: 700;
+  letter-spacing: 10rpx;
+  line-height: 1.2;
+  font-family: "SF Mono", "JetBrains Mono", Consolas, monospace;
+}
+.cc-qr { display: block; width: 340rpx; height: 340rpx; margin: 28rpx auto 0; }
+.cc-tip { display: block; margin: 16rpx 0 12rpx; font-size: 24rpx; color: var(--ink-500); }
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 16rpx;
+  padding: 24rpx 32rpx;
+  border-bottom: 1rpx solid var(--line-soft);
+}
+.iname { flex: 1; font-size: 28rpx; }
+.iqty { font-size: 26rpx; color: var(--ink-500); }
+.iamt { font-size: 28rpx; font-weight: 600; }
+
+.total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 24rpx 32rpx;
+  font-size: 26rpx;
+  color: var(--ink-500);
+}
+.tamt { font-size: 40rpx; font-weight: 700; color: var(--brand-700); }
+
+.kv {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24rpx;
+  padding: 20rpx 32rpx;
+  border-bottom: 1rpx solid var(--line-soft);
+  font-size: 26rpx;
+}
+.kv:last-child { border-bottom: none; }
+.kv .k { flex: none; color: var(--ink-500); }
+.kv .v { text-align: right; color: var(--ink-900); }
+
+.actions { display: flex; gap: 24rpx; margin-top: 8rpx; }
+.actions .btn { flex: 1; }
+
+.fail-card { padding: 60rpx 32rpx; display: flex; flex-direction: column; align-items: center; gap: 24rpx; }

@@ -1,0 +1,67 @@
+<view class="review" wx:if="{{!loading && !error}}">
+  <view class="card">
+    <view class="card-head"><text class="title">选择菜品</text></view>
+    <view class="card-body">
+      <view class="dish-pick">
+        <view
+          class="dp {{item.dishId === dishId ? 'active' : ''}}"
+          wx:for="{{items}}"
+          wx:key="dishId"
+          data-id="{{item.dishId}}"
+          bindtap="onDish"
+        >{{item.name}}</view>
+      </view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="card-head"><text class="title">评分</text></view>
+    <view class="card-body">
+      <view class="dim" wx:for="{{dims}}" wx:key="key">
+        <text class="dname">{{item.label}}</text>
+        <view class="stars">
+          <image
+            class="star"
+            wx:for="{{[1,2,3,4,5]}}"
+            wx:for-item="v"
+            wx:key="*this"
+            src="{{v <= item.value ? starFill : starEmpty}}"
+            mode="aspectFit"
+            data-dim="{{item.key}}"
+            data-v="{{v}}"
+            bindtap="onScore"
+          />
+        </view>
+        <text class="dval">{{item.value}} 分</text>
+      </view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="card-head"><text class="title">留言（选填）</text></view>
+    <view class="card-body">
+      <textarea
+        class="textarea"
+        maxlength="500"
+        placeholder="说说这道菜怎么样…"
+        value="{{content}}"
+        bindinput="onContent"
+      ></textarea>
+      <text class="tiny muted tip">留言含敏感词时需管理员审核后才会展示。</text>
+    </view>
+  </view>
+
+  <view class="btn btn-lg btn-block {{busy ? 'disabled' : ''}}" bindtap="submit">{{busy ? '提交中…' : '提交评价'}}</view>
+</view>
+
+<view class="review" wx:elif="{{loading}}">
+  <view class="skeleton" style="height: 200rpx"></view>
+  <view class="skeleton mt-3" style="height: 360rpx"></view>
+</view>
+
+<view class="review" wx:else>
+  <view class="card fail-card">
+    <text class="muted">{{error}}</text>
+    <view class="btn btn-ghost btn-sm" bindtap="load">重新加载</view>
+  </view>
+</view>

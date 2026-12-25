@@ -1,0 +1,73 @@
+<view class="orders">
+  <scroll-view class="filter-bar" scroll-x enable-flex>
+    <view
+      class="filter {{item.key === filter ? 'active' : ''}}"
+      wx:for="{{filters}}"
+      wx:key="key"
+      data-key="{{item.key}}"
+      bindtap="onFilter"
+    >{{item.label}}</view>
+  </scroll-view>
+
+  <view class="list" wx:if="{{loading}}">
+    <view class="skeleton" style="height: 300rpx; margin-bottom: 24rpx"></view>
+    <view class="skeleton" style="height: 300rpx; margin-bottom: 24rpx"></view>
+  </view>
+
+  <view class="list" wx:elif="{{list.length}}">
+    <view class="order-card" wx:for="{{list}}" wx:key="id" data-id="{{item.id}}" bindtap="goDetail">
+      <view class="oc-head">
+        <text class="badge badge-{{item.statusCls}}">{{item.statusLabel}}</text>
+        <text class="oc-slot">{{item.serveDate}} {{item.slot}} · {{item.mealLabel}}</text>
+        <text class="spacer"></text>
+        <text class="oc-amt">¥{{item.amount}}</text>
+      </view>
+
+      <view class="oc-body">
+        <view class="oc-items">{{item.itemsText}}</view>
+
+        <view class="steps" wx:if="{{item.steps.length}}">
+          <view class="step {{s.state}}" wx:for="{{item.steps}}" wx:for-item="s" wx:key="label">
+            <view class="dot"></view>
+            <text class="txt">{{s.label}}</text>
+          </view>
+        </view>
+
+        <view class="oc-sub">取餐窗口 {{item.windows}}{{item.note ? ' · 备注：' + item.note : ''}} · 下单 {{item.createdAt}}</view>
+        <view class="oc-notice {{item.active ? '' : 'muted'}}" wx:if="{{item.notice}}">{{item.notice}}</view>
+
+        <view class="oc-code {{item.active ? 'active' : ''}}" wx:if="{{item.showCode}}">
+          <text class="lbl">取餐码</text>
+          <text class="code">{{item.code}}</text>
+        </view>
+      </view>
+
+      <view class="oc-actions">
+        <view class="btn btn-ghost btn-sm" wx:if="{{item.canCancel}}" data-id="{{item.id}}" catchtap="onCancel">
+          {{busyId === item.id ? '处理中…' : (item.status === 'UNPAID' ? '取消' : '退款')}}
+        </view>
+        <view class="btn btn-ghost btn-sm" wx:if="{{item.canReview}}" data-id="{{item.id}}" catchtap="onReview">评价</view>
+        <view class="btn {{item.active ? '' : 'btn-ghost'}} btn-sm" wx:if="{{item.showCode}}" data-id="{{item.id}}" catchtap="onCode">取餐码</view>
+        <view class="btn btn-sm" wx:if="{{item.canPay}}" data-id="{{item.id}}" catchtap="onPay">去支付</view>
+      </view>
+    </view>
+  </view>
+
+  <empty
+    wx:elif="{{error}}"
+    name="alert"
+    title="订单加载失败"
+    sub="{{error}}"
+    action="重新加载"
+    bindaction="load"
+  ></empty>
+
+  <empty
+    wx:else
+    name="orders"
+    title="还没有相关订单"
+    sub="去「今日点餐」看看今天有什么好吃的。"
+    action="去点餐"
+    bindaction="goMenu"
+  ></empty>
+</view>

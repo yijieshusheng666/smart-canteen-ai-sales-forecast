@@ -1,0 +1,64 @@
+<view class="mine" wx:if="{{user}}">
+  <view class="profile">
+    <view class="avatar">{{user.initial}}</view>
+    <view class="pinfo">
+      <text class="pname">{{user.name}}</text>
+      <text class="prole">{{user.roleText}}</text>
+      <text class="pmeta">{{user.meta}}</text>
+    </view>
+    <view class="credit">
+      <text class="cv">{{user.credit}}</text>
+      <text class="cl">信用分</text>
+    </view>
+  </view>
+
+  <view class="card mt-3" wx:if="{{entries.length}}">
+    <view class="card-head"><text class="title">我的工作台</text></view>
+    <view class="card-body flush">
+      <view
+        class="cell"
+        wx:for="{{entries}}"
+        wx:key="key"
+        data-path="{{item.path}}"
+        bindtap="onEntry"
+      >
+        <image class="icon" src="{{item.iconPath}}" mode="aspectFit" />
+        <view class="col">
+          <text class="cell-title">{{item.label}}</text>
+          <text class="cell-sub">{{item.desc}}</text>
+        </view>
+        <image class="arrow" src="/assets/icons/chevronRight.svg" mode="aspectFit" />
+      </view>
+    </view>
+  </view>
+
+  <view class="card mt-3">
+    <view class="card-body flush">
+      <view class="cell" bindtap="toggleServer">
+        <image class="icon" src="/assets/icons/settings.svg" mode="aspectFit" />
+        <view class="col">
+          <text class="cell-title">服务地址</text>
+          <text class="cell-sub">{{baseUrl}}</text>
+        </view>
+        <image class="arrow" src="/assets/icons/chevronDown.svg" mode="aspectFit" />
+      </view>
+      <view class="server-form" wx:if="{{showServer}}">
+        <input class="input" value="{{serverInput}}" bindinput="onServerInput" placeholder="http://192.168.1.10:8000" />
+        <view class="server-actions">
+          <view class="btn btn-ghost btn-sm" bindtap="resetServer">恢复默认</view>
+          <view class="btn btn-sm" bindtap="saveServer">保存</view>
+        </view>
+      </view>
+      <view class="cell" bindtap="onLogout">
+        <image class="icon" src="/assets/icons/logout.svg" mode="aspectFit" />
+        <view class="col">
+          <text class="cell-title">退出登录</text>
+          <text class="cell-sub">{{user.scope}}</text>
+        </view>
+        <image class="arrow" src="/assets/icons/chevronRight.svg" mode="aspectFit" />
+      </view>
+    </view>
+  </view>
+
+  <view class="note">菜单排期、销量预测、经营报表、对账、库存采购、营养标签与系统管理属于管理端功能，请在网页版使用。智膳 · SMART-CANTEEN V1.0</view>
+</view>
