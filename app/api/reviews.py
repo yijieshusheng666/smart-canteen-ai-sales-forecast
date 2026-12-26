@@ -35,5 +35,5 @@ def list_reviews(page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)
 def reply(review_id: int, payload: ReviewReplyIn, request: Request,
           user: models.AppUser = Depends(require_perm("review", write=True)),
           db: Session = Depends(get_db)):
-    data = review_service.reply_review(db, user, review_id, payload.content, request)
+    data = review_service.reply_review(db, user, review_id, payload.content, request, payload.decision)
     return ok({"review": data})

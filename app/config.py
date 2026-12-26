@@ -8,7 +8,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+DEMO_MODE = os.getenv("DEMO_MODE") == "1"
+_default_origins = "http://127.0.0.1:8000,http://localhost:8000" if DEMO_MODE else ""
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _default_origins).split(",") if o.strip()]
+PAYMENT_GATEWAY_URL = os.getenv("PAYMENT_GATEWAY_URL", "").rstrip("/")
+PAYMENT_GATEWAY_TOKEN = os.getenv("PAYMENT_GATEWAY_TOKEN")
+WEATHER_FILE = os.getenv("WEATHER_FILE")
 DATA_DIR = Path(os.getenv("APP_DATA_DIR", str(BASE_DIR / "data")))
 MODEL_DIR = DATA_DIR / "models"
 DB_FILE = DATA_DIR / "smart_canteen.db"
@@ -17,14 +26,31 @@ DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DB_FILE}")
 SQL_ECHO = os.getenv("SQL_ECHO", "0") == "1"
 
 # 密钥类配置：开发默认值仅用于本地运行，生产环境必须通过环境变量覆盖
-JWT_SECRET = os.getenv("JWT_SECRET", "smart-canteen-dev-jwt-secret")
+JWT_SECRET = os.getenv("JWT_SECRET") or ("smart-canteen-dev-jwt-secret" if DEMO_MODE else "")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = 120          # 访问令牌两小时（SRS 6.2）
 REFRESH_TOKEN_DAYS = 7              # 刷新令牌七天（SRS 6.2）
-PICKUP_CODE_SECRET = os.getenv("PICKUP_CODE_SECRET", "smart-canteen-dev-pickup-secret")
-PAYMENT_CALLBACK_SECRET = os.getenv("PAYMENT_CALLBACK_SECRET", "smart-canteen-dev-callback-secret")
-# 会话空闲失效时间在前端计时实现（服务端令牌为无状态 JWT）
-SESSION_IDLE_MINUTES = 30
+PICKUP_CODE_SECRET = os.getenv("PICKUP_CODE_SECRET") or ("smart-canteen-dev-pickup-secret" if DEMO_MODE else "")
+PAYMENT_CALLBACK_SECRET = os.getenv("PAYMENT_CALLBACK_SECRET") or ("smart-canteen-dev-callback-secret" if DEMO_MODE else "")
+SESSION_IDLE_MINUTES = int(os.getenv("SESSION_IDLE_MINUTES", "30"))
+
+
+def validate_config():
+    if SCHEDULER_INTERVAL_SECONDS <= 0:
+        raise RuntimeError("调度间隔必须大于零")
+    if SESSION_IDLE_MINUTES <= 0 or "*" in CORS_ORIGINS:
+        raise RuntimeError("请配置正数空闲时间和明确的 CORS_ORIGINS")
+    if DEMO_MODE:
+        return
+    if PAYMENT_GATEWAY_URL and (not PAYMENT_GATEWAY_URL.startswith("https://") or not PAYMENT_GATEWAY_TOKEN):
+        raise RuntimeError("支付适配器必须使用 HTTPS 并设置 PAYMENT_GATEWAY_TOKEN")
+    secrets = (JWT_SECRET, PICKUP_CODE_SECRET, PAYMENT_CALLBACK_SECRET)
+    if len(set(secrets)) != 3 or any(
+        len(s.strip()) < 32 or len(set(s)) < 10 or s.startswith(("smart-canteen-dev-", "change-me"))
+        for s in secrets
+    ):
+        raise RuntimeError("生产环境必须分别设置三个独立的随机密钥（至少32字符）："
+                           "JWT_SECRET, PICKUP_CODE_SECRET, PAYMENT_CALLBACK_SECRET")
 
 APP_NAME = "SMART-CANTEEN 智慧食堂点餐系统"
 APP_VERSION = "1.0.0"
@@ -141,7 +167,7 @@ def _date_range(start: str, end: str) -> set[str]:
 
 HOLIDAYS = (
     {"2026-01-01", "2026-01-02", "2026-01-03"}
-    | _date_range("2026-02-16", "2026-02-22")
+    | _date_range("2026-02-15", "2026-02-23")
     | _date_range("2026-04-04", "2026-04-06")
     | _date_range("2026-05-01", "2026-05-05")
     | _date_range("2026-06-19", "2026-06-21")
@@ -149,7 +175,7 @@ HOLIDAYS = (
     | _date_range("2026-10-01", "2026-10-07")
     | {"2027-01-01"}
 )
-ADJUSTED_WORKDAYS = {"2026-09-27", "2026-10-10"}
+ADJUSTED_WORKDAYS = {"2026-01-04", "2026-02-14", "2026-02-28", "2026-05-09", "2026-09-20", "2026-10-10"}
 EXAM_WEEKS = _date_range("2026-06-15", "2026-06-30") | _date_range("2026-12-21", "2027-01-10")
 # 校历事件（crumb：仅作特征，不做额外功能）
 SCHOOL_EVENTS = {
@@ -167,7 +193,7 @@ REVIEW_LOW_SCORE = 3.0              # 评价低于阈值提醒管理员
 REPORT_EXPORT_LIMIT = 10000         # 单次导出上限
 SENSITIVE_WORDS = ("垃圾", "难吃死了", "骗子", "傻", "滚")
 AUTO_SETTLE_TIME = os.getenv("AUTO_SETTLE_TIME", "22:00")
-SCHEDULER_ENABLED = os.getenv("SCHEDULER_ENABLED", "1") == "1"
+SCHEDULER_ENABLED = os.getenv("SCHEDULER_ENABLED", "0") == "1"
 SCHEDULER_INTERVAL_SECONDS = int(os.getenv("SCHEDULER_INTERVAL_SECONDS", "15"))
 
 # 演示数据：90 天历史流水，满足模型对不少于 90 天历史的要求

@@ -1,6 +1,6 @@
-<view class="pay" wx:if="{{!loading}}">
+<view class="pay" wx:if="{{!loading && order}}">
   <!-- 待支付 -->
-  <block wx:if="{{!success}}">
+  <block wx:if="{{order.status === 'UNPAID'}}">
     <view class="card order-card">
       <view class="oc-top">
         <text class="badge badge-amber">订单已创建</text>
@@ -35,11 +35,12 @@
       </view>
     </view>
 
-    <view class="tip">演示环境：支付成功后系统自动模拟渠道异步回调，完成订单状态变更并生成取餐码。</view>
+    <view class="tip" wx:if="{{demo}}">演示环境：支付成功后系统自动模拟渠道异步回调，完成订单状态变更并生成取餐码。</view>
     <view class="btn btn-ghost btn-block" bindtap="later">稍后支付</view>
   </block>
 
   <!-- 支付成功 · 取餐码 -->
+  <view class="card" wx:elif="{{!success}}">{{order.statusLabel}}<view class="btn" bindtap="goOrders">查看订单</view></view>
   <block wx:else>
     <view class="card success">
       <text class="badge badge-green big">支付成功 · {{order.statusLabel}}</text>

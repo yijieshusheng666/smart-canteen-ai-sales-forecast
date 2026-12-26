@@ -34,7 +34,7 @@
 
   <view class="card mt-3">
     <view class="card-body flush">
-      <view class="cell" bindtap="toggleServer">
+      <view class="cell" wx:if="{{isDev}}" bindtap="toggleServer">
         <image class="icon" src="/assets/icons/settings.svg" mode="aspectFit" />
         <view class="col">
           <text class="cell-title">服务地址</text>

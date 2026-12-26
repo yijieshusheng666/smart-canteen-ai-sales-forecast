@@ -26,12 +26,14 @@ App({
     const list = data.canteens || [];
     this.globalData.canteens = list;
     let saved = 0;
-    try { saved = Number(wx.getStorageSync('sc_canteen') || 0); } catch (err) { saved = 0; }
+    try {
+      saved = Number(wx.getStorageSync('sc_canteen') || 0);
+    } catch (err) {
+      saved = 0;
+    }
     const user = store.user();
-    const id = (user && user.canteen_id)
-      || (list.find((c) => c.id === saved) || {}).id
-      || (list[0] || {}).id
-      || null;
+    const id =
+      (user && user.canteen_id) || (list.find((c) => c.id === saved) || {}).id || (list[0] || {}).id || null;
     store.setCanteenId(id);
     return list;
   },
@@ -45,7 +47,7 @@ App({
       await this.loadCanteens();
       return data.user;
     } catch (err) {
-      clearTokens();
+      this.resetSession();
       return null;
     }
   },
@@ -56,7 +58,12 @@ App({
     store.clearCart();
   },
 
-  logout() {
+  async logout() {
+    try {
+      await api.post('/api/auth/logout');
+    } catch (err) {
+      /* 离线时也清除本机令牌 */
+    }
     this.resetSession();
     wx.reLaunch({ url: '/pages/login/index' });
   },

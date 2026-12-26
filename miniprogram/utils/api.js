@@ -16,7 +16,11 @@ class ApiError extends Error {
 }
 
 function getToken(key) {
-  try { return wx.getStorageSync(key) || ''; } catch (err) { return ''; }
+  try {
+    return wx.getStorageSync(key) || '';
+  } catch (err) {
+    return '';
+  }
 }
 
 function setTokens(access, refresh) {
@@ -57,8 +61,13 @@ function buildQuery(params) {
 
 function send(method, path, body, headers) {
   return new Promise((resolve, reject) => {
+    const base = getBaseUrl();
+    if (/\.invalid(\/|$)/.test(base) || (!require('../config.js').isDev && !base.startsWith('https://'))) {
+      reject(new ApiError(0, '请先配置本版本的 HTTPS 服务域名', null, 0));
+      return;
+    }
     wx.request({
-      url: getBaseUrl() + path,
+      url: base + path,
       method,
       data: body,
       header: { Accept: 'application/json', ...headers },
@@ -79,13 +88,20 @@ async function refreshSession() {
       const res = await send('POST', '/api/auth/refresh', { refresh_token: refresh }, {});
       const payload = res.data;
       if (!payload || payload.code !== 0) {
-        throw new ApiError(payload ? payload.code : -1, payload ? payload.message : '刷新令牌失败', null, res.statusCode);
+        throw new ApiError(
+          payload ? payload.code : -1,
+          payload ? payload.message : '刷新令牌失败',
+          null,
+          res.statusCode,
+        );
       }
       setTokens(payload.data.access_token, payload.data.refresh_token);
       return payload.data;
     })();
     refreshing = task;
-    const clear = () => { if (refreshing === task) refreshing = null; };
+    const clear = () => {
+      if (refreshing === task) refreshing = null;
+    };
     task.then(clear, clear);
   }
   return refreshing;
@@ -117,7 +133,7 @@ async function request(method, path, { body, params, idempotent = false, headers
   try {
     return await oneShot(method, fullPath, body, finalHeaders);
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
+    if (!path.startsWith('/api/auth/log') && err instanceof ApiError && err.status === 401) {
       try {
         await refreshSession();
         return await oneShot(method, fullPath, body, finalHeaders);
@@ -139,4 +155,13 @@ const api = {
   del: (path, opts = {}) => request('DELETE', path, opts),
 };
 
-module.exports = { api, request, ApiError, setTokens, clearTokens, hasSession, onUnauthorized, newIdempotencyKey };
+module.exports = {
+  api,
+  request,
+  ApiError,
+  setTokens,
+  clearTokens,
+  hasSession,
+  onUnauthorized,
+  newIdempotencyKey,
+};

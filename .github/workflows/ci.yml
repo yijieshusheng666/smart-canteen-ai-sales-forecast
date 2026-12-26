@@ -1,0 +1,25 @@
+name: Canteen checks
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DEMO_MODE: '1'
+      APP_DATA_DIR: /tmp/sc-migrations
+      OMP_NUM_THREADS: '1'
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pip install -r requirements.txt
+      - run: python -m alembic upgrade head && python -m alembic check
+      - run: python -m pytest -q
+      - run: find web miniprogram -name '*.js' -print0 | xargs -0 -n1 node --check
+      - run: node --test tests/miniprogram.test.cjs
+      - run: docker build -t canteen-ci .

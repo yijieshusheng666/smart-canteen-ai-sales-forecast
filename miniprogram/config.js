@@ -1,26 +1,39 @@
-/** 后端服务地址。开发阶段在微信开发者工具中勾选「不校验合法域名」即可直连本机服务。 */
-
-const STORAGE_KEY = 'sc_base_url';
-const DEFAULT_BASE = 'http://127.0.0.1:8000';
-
-function normalize(url) {
-  return String(url || '').trim().replace(/\/+$/, '');
+// 发布前替换为已备案且配置在微信后台的请求域名。未配置时禁止发送凭证。
+const endpoints = {
+  develop: 'http://127.0.0.1:8000',
+  trial: 'https://trial.canteen.invalid',
+  release: 'https://canteen.invalid',
+};
+let env = 'release';
+try {
+  const version = wx.getAccountInfoSync().miniProgram.envVersion;
+  if (Object.keys(endpoints).includes(version)) env = version;
+} catch (err) {
+  /* 无法确定环境时禁用调试入口 */
 }
+const isDev = env === 'develop';
+const DEFAULT_BASE = endpoints[env];
+const STORAGE_KEY = 'sc_base_url';
 
 function getBaseUrl() {
+  if (!isDev) return DEFAULT_BASE;
   try {
-    return normalize(wx.getStorageSync(STORAGE_KEY)) || DEFAULT_BASE;
+    return wx.getStorageSync(STORAGE_KEY) || DEFAULT_BASE;
   } catch (err) {
     return DEFAULT_BASE;
   }
 }
 
 function setBaseUrl(url) {
-  wx.setStorageSync(STORAGE_KEY, normalize(url));
+  const value = String(url || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!isDev || !/^https?:\/\/[^/]+/.test(value)) return;
+  wx.setStorageSync(STORAGE_KEY, value);
 }
 
 function resetBaseUrl() {
-  wx.removeStorageSync(STORAGE_KEY);
+  if (isDev) wx.removeStorageSync(STORAGE_KEY);
 }
 
-module.exports = { DEFAULT_BASE, getBaseUrl, setBaseUrl, resetBaseUrl };
+module.exports = { DEFAULT_BASE, isDev, getBaseUrl, setBaseUrl, resetBaseUrl };

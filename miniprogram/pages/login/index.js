@@ -1,6 +1,6 @@
 const { api, setTokens } = require('../../utils/api.js');
 const store = require('../../utils/store.js');
-const { getBaseUrl, setBaseUrl, DEFAULT_BASE } = require('../../config.js');
+const { getBaseUrl, setBaseUrl, DEFAULT_BASE, isDev } = require('../../config.js');
 
 const DEMO_ACCOUNTS = [
   { uid: 'diner01', label: '就餐者 · 张同学' },
@@ -29,8 +29,9 @@ Page({
     phone: '',
     busy: false,
     message: '',
-    demo: DEMO_ACCOUNTS,
+    demo: [],
     nickname: '',
+    isDev,
     showServer: false,
     baseUrl: '',
     serverInput: '',
@@ -42,6 +43,12 @@ Page({
       baseUrl: getBaseUrl(),
       serverInput: getBaseUrl(),
     });
+    try {
+      const health = await api.get('/api/health');
+      if (health.demo_mode) this.setData({ demo: DEMO_ACCOUNTS });
+    } catch (err) {
+      this.setData({ message: err.message });
+    }
     const user = await getApp().ensureSession();
     if (user) {
       this.enter();
@@ -54,9 +61,15 @@ Page({
     wx.switchTab({ url: store.defaultTab() });
   },
 
-  onUid(e) { this.setData({ uid: e.detail.value }); },
-  onPassword(e) { this.setData({ password: e.detail.value }); },
-  onPhone(e) { this.setData({ phone: e.detail.value }); },
+  onUid(e) {
+    this.setData({ uid: e.detail.value });
+  },
+  onPassword(e) {
+    this.setData({ password: e.detail.value });
+  },
+  onPhone(e) {
+    this.setData({ phone: e.detail.value });
+  },
 
   onDemo(e) {
     const { uid } = e.currentTarget.dataset;
@@ -124,7 +137,9 @@ Page({
     this.setData({ showServer: !this.data.showServer });
   },
 
-  onServerInput(e) { this.setData({ serverInput: e.detail.value }); },
+  onServerInput(e) {
+    this.setData({ serverInput: e.detail.value });
+  },
 
   saveServer() {
     const url = this.data.serverInput.trim();
@@ -132,14 +147,16 @@ Page({
       wx.showToast({ title: '地址需以 http:// 或 https:// 开头', icon: 'none' });
       return;
     }
+    getApp().resetSession();
     setBaseUrl(url);
     this.setData({ baseUrl: getBaseUrl(), showServer: false });
-    wx.showToast({ title: '服务地址已保存', icon: 'success' });
+    wx.reLaunch({ url: '/pages/login/index' });
   },
 
   resetServer() {
+    getApp().resetSession();
     setBaseUrl(DEFAULT_BASE);
     this.setData({ baseUrl: getBaseUrl(), serverInput: getBaseUrl() });
-    wx.showToast({ title: '已恢复默认地址', icon: 'none' });
+    wx.reLaunch({ url: '/pages/login/index' });
   },
 });

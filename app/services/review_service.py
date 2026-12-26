@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import unicodedata
 from sqlalchemy import func
+from ..deps import ensure_canteen_scope
 from sqlalchemy.orm import Session
 
 from .. import config, models
@@ -10,8 +12,18 @@ from ..services.serializers import review_dict
 SCORE_DIMS = ("口味", "分量", "温度", "性价比")
 
 
-def _filter_text(text: str) -> tuple[str, str]:
-    if any(w in (text or "") for w in config.SENSITIVE_WORDS):
+def normalize(text):
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def words(db):
+    policy = db.get(models.ModerationPolicy, 1)
+    return policy.words if policy else list(config.SENSITIVE_WORDS)
+
+
+def _filter_text(db, text: str) -> tuple[str, str]:
+    content = normalize(text)
+    if any(normalize(w) in content for w in words(db)):
         return text, "PENDING_REVIEW"
     return text, "APPROVED"
 
@@ -20,8 +32,8 @@ def _stall_for_review(db: Session, review: models.Review) -> str:
     order = db.get(models.OrderMain, review.order_id)
     if not order or not order.menu_id:
         return ""
-    item = db.query(models.MenuItem).filter_by(menu_id=order.menu_id, dish_id=review.dish_id).first()
-    return item.stall.name if item and item.stall else ""
+    stalls = {i.stall_id for i in order.items if i.dish_id == review.dish_id}
+    return "、".join(s.name for s in db.query(models.Stall).filter(models.Stall.id.in_(stalls)))
 
 
 def create_review(db: Session, user: models.AppUser, order_id: int, dish_id: int,
@@ -51,7 +63,7 @@ def create_review(db: Session, user: models.AppUser, order_id: int, dish_id: int
         score[dim] = round(v, 1)
     if len(content or "") > 500:
         raise BizError(40001, "评价内容不能超过 500 字")
-    text, status = _filter_text(content or "")
+    text, status = _filter_text(db, content or "")
     review = models.Review(order_id=order_id, dish_id=dish_id, score_json=score,
                            content=text, status=status)
     db.add(review)
@@ -70,6 +82,11 @@ def list_reviews(db: Session, user: models.AppUser, page: int, size: int,
     from .. import security
     is_admin = security.has_perm(user.role_mask, "review", write=True)
     q = db.query(models.Review)
+    if is_admin:
+        q = q.join(models.OrderMain, models.OrderMain.id == models.Review.order_id).filter(
+            models.OrderMain.canteen_id == user.canteen_id)
+    pending = q.filter(models.Review.status == "PENDING_REVIEW").count() if is_admin else 0
+    approved = q.filter(models.Review.status == "APPROVED")
     if not is_admin:
         q = q.filter(models.Review.status == "APPROVED")
     elif status:
@@ -79,14 +96,18 @@ def list_reviews(db: Session, user: models.AppUser, page: int, size: int,
 
     def ser(r):
         data = review_dict(r)
+        if is_admin:
+            data["account"] = db.get(models.OrderMain, r.order_id).user.campus_uid
+        if not is_admin and r.reply_status != "APPROVED":
+            data["reply"] = ""
         data["stall_name"] = _stall_for_review(db, r)
         return data
 
-    result = paginate(q.order_by(models.Review.id.desc()), page, size, ser)
+    result = paginate(q.order_by(models.Review.created_at.desc(), models.Review.id.desc()), page, size, ser)
 
     # 按菜品汇总（FR-08-02）
     group = (
-        db.query(models.Review.dish_id, models.Dish.name, func.count(models.Review.id))
+        approved.with_entities(models.Review.dish_id, models.Dish.name, func.count(models.Review.id))
         .join(models.Dish, models.Dish.id == models.Review.dish_id)
         .filter(models.Review.status == "APPROVED")
         .group_by(models.Review.dish_id, models.Dish.name)
@@ -95,7 +116,7 @@ def list_reviews(db: Session, user: models.AppUser, page: int, size: int,
     summary = []
     for did, name, count in group:
         total = 0.0
-        rows = db.query(models.Review).filter_by(dish_id=did, status="APPROVED").all()
+        rows = approved.filter(models.Review.dish_id == did).all()
         for r in rows:
             vals = list((r.score_json or {}).values())
             if vals:
@@ -103,31 +124,33 @@ def list_reviews(db: Session, user: models.AppUser, page: int, size: int,
         avg = round(total / count, 2) if count else 0
         summary.append({"dish_id": did, "dish_name": name, "count": count,
                         "avg_score": avg, "low": avg < config.REVIEW_LOW_SCORE})
+    result["pending"] = pending
     result["summary"] = sorted(summary, key=lambda x: x["avg_score"])
     result["low_score_alerts"] = [s for s in result["summary"] if s["low"]]
     result["low_score_threshold"] = config.REVIEW_LOW_SCORE
     return result
 
 
-def reply_review(db: Session, user: models.AppUser, review_id: int, content: str, request) -> dict:
+def reply_review(db: Session, user: models.AppUser, review_id: int, content: str, request, decision=None) -> dict:
     review = db.get(models.Review, review_id)
     if not review:
         raise BizError(40401, "评价不存在")
     order = db.get(models.OrderMain, review.order_id)
-    if user.canteen_id and order and user.canteen_id != order.canteen_id:
-        raise BizError(40302, "超出本食堂数据范围", http_status=403)
-    if not (content or "").strip():
+    ensure_canteen_scope(user, order.canteen_id)
+    if decision:
+        review.status = decision
+    if not decision and not (content or "").strip():
         raise BizError(40001, "回复内容不能为空")
     if len(content) > 500:
         raise BizError(40001, "回复内容不能超过 500 字")
-    text, status = _filter_text(content)
-    review.reply = text
-    review.reply_status = status
+    if content.strip():
+        review.reply, review.reply_status = _filter_text(db, content)
+    status = review.reply_status
     review.replied_by = user.id
     from ..common import now
     review.replied_at = now()
     audit(db, user, "REVIEW_REPLY", "review", review.id,
-          {"reply_status": status}, request)
+          {"reply_status": status, "decision": decision}, request)
     db.commit()
     db.refresh(review)
     data = review_dict(review)

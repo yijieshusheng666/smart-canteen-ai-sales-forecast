@@ -1,267 +1,106 @@
+import { desk, params, bar, action, photo, total } from '../layout.js';
 import { api } from '../api.js';
 import {
   icon,
-  esc, num, fmtDateTime, mealLabel, statusBadge, toast, openModal, confirmDialog,
-  setBusy, emptyState, fmtTime, todayISO,
+  esc,
+  num,
+  fmtDateTime,
+  mealLabel,
+  statusBadge,
+  toast,
+  openModal,
+  confirmDialog,
+  setBusy,
+  emptyState,
+  fmtTime,
+  todayISO,
 } from '../ui.js';
 
-let selectedMenuId = null;
-let prepRoot = null;
-let prepCtx = null;
-const VIEW_KEY = 'sc_prep_view';
-let boardView = localStorage.getItem(VIEW_KEY) === 'table' ? 'table' : 'card';
-let boardCache = null;
-
-/* ================================================================== */
-/* 备餐看板                                                            */
-/* ================================================================== */
+let prepRoot, prepCtx;
 export async function renderPrepBoard(root, ctx) {
   prepRoot = root;
   prepCtx = ctx;
-  root.innerHTML = `
-    <div class="page-head">
-      <div><h1>备餐看板</h1><div class="desc">按档口汇总的建议备餐份数，可打印张贴。菜品上架后预订用户会收到取餐提醒。</div></div>
-      <div class="page-actions">
-        <select class="select min-w-240" id="prep-menu-select"></select>
-        <div class="tabs no-print" id="prep-view">
-          <button class="tab ${boardView === 'card' ? 'active' : ''}" data-view="card">卡片</button>
-          <button class="tab ${boardView === 'table' ? 'active' : ''}" data-view="table">表格</button>
-        </div>
-        <button class="btn btn-ghost" id="prep-refresh">${icon('refresh')}刷新</button>
-        <button class="btn btn-ghost" id="prep-print">${icon('print')}打印备餐单</button>
-      </div>
-    </div>
-    <div id="prep-stage"><div class="skeleton" style="height:200px"></div></div>`;
-  document.getElementById('prep-refresh').addEventListener('click', () => loadBoard());
-  document.getElementById('prep-print').addEventListener('click', () => window.print());
-  document.getElementById('prep-menu-select').addEventListener('change', (e) => {
-    selectedMenuId = Number(e.target.value);
-    loadBoard();
-  });
-  document.getElementById('prep-view').addEventListener('click', (e) => {
-    const tab = e.target.closest('[data-view]');
-    if (!tab || tab.dataset.view === boardView) return;
-    boardView = tab.dataset.view;
-    localStorage.setItem(VIEW_KEY, boardView);
-    document.querySelectorAll('#prep-view .tab').forEach((x) => x.classList.toggle('active', x === tab));
-    if (boardCache) renderBoard(boardCache.menu, boardCache.data, boardCache.itemMap);
-  });
   await loadBoard();
 }
 
-async function fetchMenus(ctx) {
-  const cid = ctx.state.user.canteen_id || ctx.state.canteenId;
-  const data = await api.get('/api/menus', { canteen_id: cid });
-  const rank = { ORDERING: 0, CUTOFF: 1, FORECASTING: 2, PREPARING: 3, SERVING: 4, SETTLED: 8, REVIEWED: 9, MENU_PUBLISHED: -1 };
-  const today = todayISO();
-  return (data.menus || []).sort((a, b) => {
-    const da = a.serve_date === today ? -1 : 0;
-    const db = b.serve_date === today ? -1 : 0;
-    if (da !== db) return da - db;
-    if (a.serve_date !== b.serve_date) return b.serve_date.localeCompare(a.serve_date);
-    return (rank[a.status] ?? 5) - (rank[b.status] ?? 5);
-  });
-}
-
 async function loadBoard() {
-  const stage = document.getElementById('prep-stage');
-  const select = document.getElementById('prep-menu-select');
-  if (!stage) return;
-  try {
-    const menus = await fetchMenus(prepCtx);
-    if (!menus.length) {
-      stage.innerHTML = `<div class="card">${emptyState('暂无菜单', '等待食堂管理员发布菜单。', '空')}</div>`;
-      return;
-    }
-    if (!selectedMenuId || !menus.some((m) => m.id === selectedMenuId)) {
-      selectedMenuId = (menus.find((m) => ['PREPARING', 'SERVING', 'FORECASTING', 'CUTOFF', 'ORDERING'].includes(m.status)) || menus[0]).id;
-    }
-    select.innerHTML = menus.map((m) => `<option value="${m.id}" ${m.id === selectedMenuId ? 'selected' : ''}>${esc(m.serve_date)} ${esc(mealLabel(m.meal_type))} · ${esc(m.status_label)}</option>`).join('');
-    const menu = menus.find((m) => m.id === selectedMenuId);
-    const [planData, viewData] = await Promise.all([
-      api.get('/api/prep-plans', { menu_id: menu.id }).catch((err) => ({ error: err })),
-      api.get('/api/menus/today', { canteen_id: menu.canteen_id, serve_date: menu.serve_date, meal_type: menu.meal_type })
-        .catch((err) => ({ error: err })),
-    ]);
-    if (planData.error) {
-      stage.innerHTML = `<div class="card">${emptyState('无法加载备餐计划', planData.error.message, '!')}</div>`;
-      return;
-    }
-    const view = viewData.menus?.[0];
-    const itemMap = {};
-    (view?.stalls || []).forEach((s) => s.items.forEach((i) => { itemMap[`${i.stall_id}-${i.dish_id}`] = i; }));
-    boardCache = { menu, data: planData, itemMap };
-    renderBoard(menu, planData, itemMap);
-  } catch (err) {
-    stage.innerHTML = `<div class="card">${emptyState('加载失败', err.message, '!')}</div>`;
-    toast(err.message, 'error');
-  }
-}
-
-function renderBoard(menu, data, itemMap) {
-  const stage = document.getElementById('prep-stage');
-  const confirmed = data.plans.filter((p) => p.confirmed_qty !== null).length;
-  const rows = data.plans.map((p) => {
-    const item = itemMap[`${p.stall_id}-${p.dish_id}`];
-    const planned = Number(item?.planned_qty ?? p.plan_qty ?? 0);
-    const remaining = item ? Number(item.remaining || 0) : null;
-    const done = remaining === null ? 0 : Math.max(0, planned - remaining);
-    const pct = planned > 0 ? Math.round((done / planned) * 100) : 0;
-    const state = remaining === 0 ? 'soldout' : (planned > 0 && remaining / planned <= 0.1 ? 'warn' : '');
-    return { p, item, planned, remaining, done, pct, state };
-  });
-  const totalPlanned = rows.reduce((s, r) => s + r.planned, 0);
-  const totalRemaining = rows.reduce((s, r) => s + (r.remaining || 0), 0);
-  const totalDone = rows.reduce((s, r) => s + r.done, 0);
-  const overall = totalPlanned > 0 ? Math.round((totalDone / totalPlanned) * 100) : 0;
-  // 预警卡片排到最前，其余保持原顺序
-  const ordered = [...rows].sort((a, b) => (b.state ? 1 : 0) - (a.state ? 1 : 0));
-
-  const meterCls = (pct) => (pct >= 90 ? 'green' : pct >= 50 ? 'amber' : 'red');
-
-  const cardView = `<div class="prep-grid">
-    ${ordered.map((r) => `<article class="prep-card ${r.state}">
-      <div class="pc-head">
-        <div>
-          <div class="pc-name">${esc(r.p.dish_name)}</div>
-          <div class="pc-stall">${esc(r.p.stall_name)}</div>
-        </div>
-        ${r.item ? statusBadge(r.item.status, r.item.status_label) : '<span class="badge badge-gray">未上架</span>'}
-      </div>
-      <div class="pc-nums">
-        <div class="pc-num"><b>${num(r.planned)}</b><span>计划</span></div>
-        <div class="pc-num"><b>${num(r.done)}</b><span>已出</span></div>
-        <div class="pc-num"><b>${r.remaining === null ? '—' : num(r.remaining)}</b><span>剩余</span></div>
-      </div>
-      <span class="meter ${meterCls(r.pct)}"><i style="width:${r.pct}%"></i></span>
-      <div class="pc-foot">
-        <span class="pc-pct">完成度 ${r.pct}%</span>
-        <span class="row no-print">
-          ${r.item ? (r.item.status === 'SOLD_OUT'
-            ? `<button class="btn btn-ghost btn-sm" data-status="SELLING" data-item="${r.item.id}">恢复可售</button>`
-            : `<button class="btn btn-ghost btn-sm" data-status="SOLD_OUT" data-item="${r.item.id}">登记售罄</button>`) : ''}
-          ${r.item ? `<button class="btn btn-ghost btn-sm" data-waste="${r.item.id}" data-name="${esc(r.p.dish_name)}">剩餐登记</button>` : ''}
-        </span>
-      </div>
-    </article>`).join('')}
-  </div>`;
-
-  const tableView = `<div class="table-wrap">
-    <table class="table">
-      <thead><tr>
-        <th>档口</th><th>菜品</th><th class="num">建议份数</th><th class="num">确认份数</th>
-        <th>可售状态</th><th class="num">剩余</th><th>完成度</th><th class="actions no-print">操作</th>
-      </tr></thead>
-      <tbody>
-        ${rows.map((r) => `<tr class="${r.state === 'soldout' ? 'row-danger' : r.state === 'warn' ? 'row-warn' : ''}">
-          <td>${esc(r.p.stall_name)}</td>
-          <td><b>${esc(r.p.dish_name)}</b></td>
-          <td class="num">${num(r.p.plan_qty)}</td>
-          <td class="num"><b>${r.p.confirmed_qty === null ? '未确认' : num(r.p.confirmed_qty)}</b></td>
-          <td>${r.item ? statusBadge(r.item.status, r.item.status_label) : '<span class="muted">—</span>'}</td>
-          <td class="num">${r.remaining === null ? '—' : num(r.remaining)}</td>
-          <td><span class="meter meter-inline ${meterCls(r.pct)}"><i style="width:${r.pct}%"></i></span> <span class="tiny muted">${r.pct}%</span></td>
-          <td class="actions no-print">
-            ${r.item ? (r.item.status === 'SOLD_OUT'
-              ? `<button class="btn btn-ghost btn-sm" data-status="SELLING" data-item="${r.item.id}">恢复可售</button>`
-              : `<button class="btn btn-ghost btn-sm" data-status="SOLD_OUT" data-item="${r.item.id}">登记售罄</button>`) : ''}
-            ${r.item ? `<button class="btn btn-ghost btn-sm" data-waste="${r.item.id}" data-name="${esc(r.p.dish_name)}">剩餐登记</button>` : ''}
-          </td>
-        </tr>`).join('')}
-      </tbody>
-    </table>
-  </div>`;
-
-  stage.innerHTML = `
-    <div class="prep-board">
-      <div class="summary-grid mb-16">
-        <div class="stat"><div class="label">计划总份数</div><div class="value">${num(totalPlanned)}<small>份</small></div><div class="foot">${data.plans.length} 道菜</div></div>
-        <div class="stat green"><div class="label">已确认</div><div class="value">${confirmed}<small>/ ${data.plans.length} 道</small></div><div class="foot">未确认的菜品不会生成领料单</div></div>
-        <div class="stat amber"><div class="label">当前剩余</div><div class="value">${num(totalRemaining)}<small>份</small></div><div class="foot">售罄或临期菜品会排到最前</div></div>
-        <div class="stat"><div class="label">整体完成度</div><div class="value">${overall}<small>%</small></div><div class="foot"><span class="meter ${meterCls(overall)} w-full"><i style="width:${overall}%"></i></span></div></div>
-        <div class="stat blue"><div class="label">菜单状态</div><div class="value value-text">${esc(menu.status_label)}</div><div class="foot">截单 ${esc(fmtDateTime(menu.cutoff_at))}</div></div>
-      </div>
-      <div class="card mb-16">
-        <div class="card-head">
-          <div>
-            <h3>${esc(menu.serve_date)} · ${esc(mealLabel(menu.meal_type))} · 备餐单</h3>
-            <div class="hint">${esc(menu.status_label)} · 截单 ${esc(fmtDateTime(menu.cutoff_at))} · 共 ${data.plans.length} 道菜（已确认 ${confirmed}）</div>
-          </div>
-          <div class="row no-print">
-            ${statusBadge(menu.status, menu.status_label)}
-            ${['PREPARING', 'SERVING'].includes(menu.status)
-              ? `<button class="btn ${menu.status === 'PREPARING' ? '' : 'btn-ghost'} btn-sm" id="serve-menu">${menu.status === 'PREPARING' ? '开餐上架' : '已开餐'}</button>`
-              : ''}
-          </div>
-        </div>
-        <div class="card-body">
-          ${data.plans.length ? (boardView === 'table' ? tableView : cardView)
-            : emptyState('尚无备餐计划', '食堂管理员生成并确认预测结果后，这里会出现按档口汇总的备餐单。', '空')}
-        </div>
-      </div>
-      <div class="grid grid-2">
-        <div class="card">
-          <div class="card-head"><h3>原料需求（按配方展开）</h3><span class="hint">确认计划后生成领料单</span></div>
-          <div class="card-body">
-            ${data.material_requirements?.length ? `
-              <div class="table-wrap"><table class="table">
-                <thead><tr><th>原料</th><th class="num">需求量</th><th class="num">当前库存</th><th class="num">缺口</th></tr></thead>
-                <tbody>${data.material_requirements.map((r) => `<tr class="${r.shortage > 0 ? 'row-danger' : ''}">
-                  <td>${esc(r.name)}</td><td class="num">${r.required_qty} ${esc(r.unit)}</td>
-                  <td class="num">${r.stock} ${esc(r.unit)}</td>
-                  <td class="num">${r.shortage > 0 ? `<span class="badge badge-red">缺 ${r.shortage}</span>` : '—'}</td>
-                </tr>`).join('')}</tbody>
-              </table></div>` : '<p class="muted small">暂无可展开的原料需求。</p>'}
-            ${data.dishes_without_recipe?.length ? `<p class="small mt-12"><span class="badge badge-amber">缺配方</span> 以下菜品尚未维护配方：${esc(data.dishes_without_recipe.join('、'))}</p>` : ''}
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>档口操作提示</h3></div>
-          <div class="card-body hint-list">
-            <p>· 菜品售罄后点击「登记售罄」，前台将实时置灰，无法继续下单。</p>
-            <p>· 开餐上架后，已支付订单会自动转为「待取餐」并显示取餐窗口。</p>
-            <p>· 收餐后登记各菜品剩余份数与重量，日报剩餐率即时更新。</p>
-            <p>· 备餐计划仅作建议，可结合现场情况调整，调整记录会进入模型反馈样本。</p>
-          </div>
-        </div>
-      </div>
-    </div>`;
-
-  document.getElementById('serve-menu')?.addEventListener('click', async (e) => {
-    const ok = await confirmDialog({
-      title: '开餐上架',
-      message: '开餐后该菜单进入取餐核销阶段，已支付订单将转为「待取餐」。是否继续？',
-      confirmText: '确认开餐',
+  const root = prepRoot,
+    ctx = prepCtx;
+  const { menus } = await api.get('/api/menus/today', params());
+  const block = menus[0];
+  const menu = block?.menu;
+  const data = menu
+    ? await api.get('/api/prep-plans', { menu_id: menu.id })
+    : { waiting: 0, completed: 0, plans: [] };
+  const rows = (block?.stalls || [])
+    .filter((s) => !ctx.state.user.stall_id || ctx.state.user.stall_id === s.id)
+    .flatMap((s) => s.items)
+    .map((i) => {
+      const plan = data.plans.find((p) => p.dish_id === i.dish_id && p.stall_id === i.stall_id);
+      return { ...i, goal: plan?.confirmed_qty ?? plan?.plan_qty ?? i.reserved_qty };
     });
-    if (!ok) return;
-    setBusy(e.target, true, '处理中…');
+  const work = ['PREPARING', 'SERVING'].includes(menu?.status);
+  const body = `<div class="spread"><h3>${esc(menu?.status_label || '暂无菜单')}</h3><div class="tools">${action('print', icon('print') + ' 打印') + action('reload', icon('refresh') + ' 刷新')}${work ? action('serve', menu.status === 'SERVING' ? '更新上架' : '开餐上架') : ''}</div></div>
+    <div class="tile-list">${rows
+      .map((r) => {
+        const progress = r.goal ? Math.min(100, Math.round((100 * r.prepared_qty) / r.goal)) : 0;
+        return `<section class="panel"><div class="pad"><div class="inline">${photo(r)}<div><h3>${esc(r.stall_name)} · ${esc(r.name)}</h3>
+      <span class="badge ${progress === 100 ? 'badge-green' : 'badge-amber'}">${progress === 100 ? '已出餐' : work ? '制作中' : r.status_label}</span></div></div>
+      <div class="spread mt-16"><span>计划 <b>${r.goal}</b> / 已备 <b>${r.prepared_qty}</b></span><b>${progress}%</b></div>${bar(progress)}</div>
+      <div class="side-foot tools"><button class="plain" data-waste="${r.id}">剩餐</button><button class="plain" data-status="${r.id}">${r.status === 'SELLING' ? '售罄' : '恢复可售'}</button>
+      <button class="btn btn-sm" style="margin-left:auto" data-done="${r.id}" ${work ? '' : 'disabled'}>${progress === 100 ? '更新进度' : '标记出餐'}</button></div></section>`;
+      })
+      .join('')}</div>`;
+  root.innerHTML = desk(
+    [
+      [
+        '待备餐份数',
+        total(rows, (i) => Math.max(0, i.goal - i.prepared_qty)) + '份',
+        data.plans.length ? '按备餐计划' : '尚无计划，按预订量统计',
+      ],
+      ['当前待核销', data.waiting + '单', menu?.meal_label || '本餐次'],
+      ['已完成核销', data.completed + '单', navigator.onLine ? '网络已连接' : '当前离线'],
+    ],
+    body,
+    '快速核销工作台',
+    '',
+  );
+  const refresh = async (fn) => {
     try {
-      await api.post(`/api/menus/${menu.id}/serve`);
-      toast('已开餐，预订用户将收到取餐提醒', 'success');
-      loadBoard();
-    } catch (err) {
-      toast(err.message, 'error');
-      setBusy(e.target, false);
+      await fn();
+      await loadBoard();
+    } catch (e) {
+      toast(e.message, 'error');
     }
+  };
+  root.querySelector('#print').onclick = () => window.print();
+  root.querySelector('#reload').onclick = loadBoard;
+  if (root.querySelector('#serve'))
+    root.querySelector('#serve').onclick = () => refresh(() => api.post(`/api/menus/${menu.id}/serve`));
+  rows.forEach((r) => {
+    root.querySelector(`[data-waste="${r.id}"]`).onclick = () => openWasteModal(r.id, r.name);
+    root.querySelector(`[data-status="${r.id}"]`).onclick = () =>
+      refresh(() =>
+        api.patch(`/api/menu-items/${r.id}/status`, {
+          status: r.status === 'SELLING' ? 'SOLD_OUT' : 'SELLING',
+        }),
+      );
+    root.querySelector(`[data-done="${r.id}"]`).onclick = () => {
+      const m = openModal({
+        title: r.name + ' · 出餐进度',
+        body: `<label>累计备好份数<input type="number" min="0" class="input" value="${r.goal}"></label>`,
+        footer: action('save-progress', '确认'),
+      });
+      m.root.querySelector('#save-progress').onclick = () =>
+        refresh(async () => {
+          await api.post(
+            `/api/menu-items/${r.id}/prepare?qty=${Number(m.body.querySelector('input').value)}`,
+          );
+          m.close();
+        });
+    };
   });
-
-  stage.querySelectorAll('[data-status]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      setBusy(btn, true, '处理中…');
-      try {
-        await api.patch(`/api/menu-items/${btn.dataset.item}/status`, { status: btn.dataset.status });
-        toast(btn.dataset.status === 'SOLD_OUT' ? '已登记售罄' : '已恢复可售', 'success');
-        loadBoard();
-      } catch (err) {
-        toast(err.message, 'error');
-        setBusy(btn, false);
-      }
-    });
-  });
-
-  stage.querySelectorAll('[data-waste]').forEach((btn) => {
-    btn.addEventListener('click', () => openWasteModal(Number(btn.dataset.waste), btn.dataset.name));
-  });
+  await renderVerify(root.querySelector('.side-body'), ctx);
 }
 
 function openWasteModal(menuItemId, dishName) {
@@ -306,13 +145,21 @@ const LOG_KEY = 'sc_verify_log';
 let lastVerify = null;
 
 function loadQueue() {
-  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch { return []; }
+  try {
+    return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]');
+  } catch {
+    return [];
+  }
 }
 function saveQueue(items) {
   localStorage.setItem(QUEUE_KEY, JSON.stringify(items.slice(-500)));
 }
 function loadLog() {
-  try { return JSON.parse(localStorage.getItem(LOG_KEY) || '[]'); } catch { return []; }
+  try {
+    return JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
+  } catch {
+    return [];
+  }
 }
 function pushLog(entry) {
   const log = loadLog();
@@ -324,11 +171,15 @@ function renderLog() {
   if (!box) return;
   const log = loadLog().slice().reverse();
   box.innerHTML = log.length
-    ? log.map((x) => `<div class="log-item">
+    ? log
+        .map(
+          (x) => `<div class="log-item">
         <span class="badge ${x.kind === 'ok' ? 'badge-green' : x.kind === 'dup' ? 'badge-amber' : 'badge-red'}">${x.kind === 'ok' ? '成功' : x.kind === 'dup' ? '重复' : '失败'}</span>
         <span class="code">${esc(x.code)}</span>
         <span class="meta">${esc(fmtDateTime(x.at))}</span>
-      </div>`).join('')
+      </div>`,
+        )
+        .join('')
     : '<p class="tiny muted">本次会话还没有核销记录。</p>';
 }
 function terminalId() {
@@ -343,52 +194,14 @@ function terminalId() {
 export async function renderVerify(root, ctx) {
   const isAdmin = (ctx.state.user.roles || []).includes('CANTEEN_ADMIN');
   const offline = localStorage.getItem('sc_offline_mode') === '1';
-  root.innerHTML = `
-    <div class="page-head">
-      <div><h1>取餐核销</h1><div class="desc">扫描取餐二维码，或直接输入八位取餐码。系统校验签名、订单状态与取餐时段，同一码只允许核销一次。</div></div>
-      <div class="page-actions"><span class="badge badge-gray">终端 ${esc(terminalId())}</span></div>
-    </div>
-    <div class="verify-layout">
-      <div class="card">
-        <div class="card-head"><h3>核销取餐码</h3><span class="hint">${isAdmin ? '管理员可在时段外授权核销' : '时段外核销需管理员授权'}</span></div>
-        <div class="card-body">
-          <div class="verify-input">
-            <input id="pickup-code" maxlength="8" autocomplete="off" autofocus placeholder="输入 8 位取餐码" />
-            <button class="btn btn-lg w-120" id="verify-btn">核销</button>
-          </div>
-          <div class="row mt-12">
-            <label class="checkbox"><input type="checkbox" id="offline-toggle" ${offline ? 'checked' : ''} /> 离线模式（断网时先本地记录）</label>
-            <span class="spacer"></span>
-            ${isAdmin ? '<label class="checkbox"><input type="checkbox" id="force-toggle" /> 时段外授权核销</label>' : ''}
-          </div>
-          <p class="scan-hint">扫码枪可直接将二维码内容输入到上方输入框并按回车。连续校验失败会临时锁定该码十分钟。</p>
-          <div id="verify-result"></div>
-        </div>
-      </div>
-      <aside class="stack">
-        <div class="card">
-          <div class="card-head"><h3>最近核销流水</h3><span class="hint">保留最近 10 条</span></div>
-          <div class="card-body"><div class="log-list" id="verify-log"></div></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>离线核销队列</h3><span class="badge badge-amber" id="queue-count">0</span></div>
-          <div class="card-body">
-            <p class="offline-queue">断网时核销记录暂存本机，恢复网络后按终端时间同步；服务端按取餐码去重，重复记录以最早时间为准。</p>
-            <div id="queue-list" class="mt-12"></div>
-            <button class="btn btn-ghost btn-block mt-12" id="sync-btn">同步离线记录</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>核对提示</h3></div>
-          <div class="card-body hint-list">
-            <p>· 未支付订单不会生成有效取餐码。</p>
-            <p>· 同一码重复核销会返回首次核销时间与档口。</p>
-            <p>· 取餐时段外核销需管理员授权，授权动作记录审计日志。</p>
-          </div>
-        </div>
-      </aside>
-    </div>`;
-
+  root.innerHTML = `<button class="inset plain" style="width:100%;padding:24px 0" id="scan">${icon('scan', 'scanner')}<h3>扫描取餐二维码</h3><small>使用扫码枪或手动输入</small></button>
+    <label class="field mt-16">输入核销码<input id="pickup-code" class="input" maxlength="8" autocomplete="off" placeholder="8 位取餐码"></label>
+    <button class="btn btn-block" id="verify-btn">确认核销</button><div id="verify-result"></div>
+    <div class="tools small mt-12"><label><input type="checkbox" id="offline-toggle" ${offline ? 'checked' : ''}> 离线模式</label>
+    ${isAdmin ? '<label><input type="checkbox" id="force-toggle"> 时段外授权</label>' : ''}</div>
+    <hr class="rule"><h3>最近核销记录</h3><div class="log-list" id="verify-log"></div>
+    <details><summary>离线记录 (<span id="queue-count"></span>)</summary><div id="queue-list"></div><button class="btn btn-ghost btn-block" id="sync-btn">同步离线记录</button></details>`;
+  root.querySelector('#scan').onclick = () => root.querySelector('#pickup-code').focus();
   const input = document.getElementById('pickup-code');
   const btn = document.getElementById('verify-btn');
   const resultBox = document.getElementById('verify-result');
@@ -402,7 +215,10 @@ export async function renderVerify(root, ctx) {
 
   const doVerify = async () => {
     const code = input.value.trim().toUpperCase();
-    if (!code) { toast('请输入取餐码', 'warn'); return; }
+    if (!code) {
+      toast('请输入取餐码', 'warn');
+      return;
+    }
     if (offlineToggle.checked) {
       const queue = loadQueue();
       queue.push({ pickup_code: code, verified_at: new Date().toISOString(), channel: 'OFFLINE' });
@@ -417,11 +233,15 @@ export async function renderVerify(root, ctx) {
     }
     setBusy(btn, true, '核销中…');
     try {
-      const data = await api.post('/api/pickup/verify', {
-        pickup_code: code,
-        channel: 'MANUAL',
-        force: Boolean(forceToggle?.checked),
-      }, { idempotent: true });
+      const data = await api.post(
+        '/api/pickup/verify',
+        {
+          pickup_code: code,
+          channel: 'MANUAL',
+          force: Boolean(forceToggle?.checked),
+        },
+        { idempotent: true },
+      );
       lastVerify = null;
       resultBox.innerHTML = `
         <div class="verify-result ok big">
@@ -453,7 +273,11 @@ export async function renderVerify(root, ctx) {
         document.getElementById('force-verify').addEventListener('click', async (e) => {
           setBusy(e.target, true, '授权核销中…');
           try {
-            const data = await api.post('/api/pickup/verify', { pickup_code: lastVerify, channel: 'MANUAL', force: true }, { idempotent: true });
+            const data = await api.post(
+              '/api/pickup/verify',
+              { pickup_code: lastVerify, channel: 'MANUAL', force: true },
+              { idempotent: true },
+            );
             resultBox.innerHTML = `<div class="verify-result ok big"><h4>${icon('checkCircle')}已授权核销</h4>
               <div class="small">订单 <span class="mono">${esc(data.order_no)}</span> · 核销时间 ${esc(fmtDateTime(data.verified_at))}</div>
               <div class="tiny muted mt-8">授权动作已记录审计日志。</div></div>`;
@@ -479,7 +303,9 @@ export async function renderVerify(root, ctx) {
   };
 
   btn.addEventListener('click', doVerify);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') doVerify(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') doVerify();
+  });
   document.getElementById('sync-btn').addEventListener('click', syncQueue);
 
   function renderQueue() {
@@ -487,9 +313,15 @@ export async function renderVerify(root, ctx) {
     document.getElementById('queue-count').textContent = String(queue.length);
     const list = document.getElementById('queue-list');
     list.innerHTML = queue.length
-      ? queue.slice(-5).reverse().map((q) => `<div class="row row-line row-dashed small">
+      ? queue
+          .slice(-5)
+          .reverse()
+          .map(
+            (q) => `<div class="row row-line row-dashed small">
           <span class="mono">${esc(q.pickup_code)}</span><span class="spacer"></span>
-          <span class="muted tiny">${esc(fmtDateTime(q.verified_at))}</span></div>`).join('')
+          <span class="muted tiny">${esc(fmtDateTime(q.verified_at))}</span></div>`,
+          )
+          .join('')
       : '<p class="tiny muted">暂无离线记录。</p>';
   }
   renderQueue();
@@ -497,14 +329,21 @@ export async function renderVerify(root, ctx) {
 
   async function syncQueue() {
     const queue = loadQueue();
-    if (!queue.length) { toast('没有待同步记录', 'info'); return; }
+    if (!queue.length) {
+      toast('没有待同步记录', 'info');
+      return;
+    }
     const btnSync = document.getElementById('sync-btn');
     setBusy(btnSync, true, '同步中…');
     try {
-      const data = await api.post('/api/pickup/offline-sync', {
-        terminal_id: terminalId(),
-        records: queue.map((q) => ({ pickup_code: q.pickup_code, verified_at: q.verified_at })),
-      }, { idempotent: true });
+      const data = await api.post(
+        '/api/pickup/offline-sync',
+        {
+          terminal_id: terminalId(),
+          records: queue.map((q) => ({ pickup_code: q.pickup_code, verified_at: q.verified_at })),
+        },
+        { idempotent: true },
+      );
       const failedCodes = new Set((data.failed || []).map((f) => f.pickup_code));
       const remaining = queue.filter((q) => failedCodes.has(q.pickup_code));
       saveQueue(remaining);

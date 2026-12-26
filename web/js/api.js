@@ -28,20 +28,26 @@ export function setTokens(access, refresh) {
 }
 
 export function clearTokens() {
+  sessionStorage.removeItem('sc_tickets');
   accessToken = '';
   refreshToken = '';
   sessionStorage.removeItem(ACCESS_KEY);
   sessionStorage.removeItem(REFRESH_KEY);
 }
 
-export function hasSession() { return Boolean(accessToken); }
+export function hasSession() {
+  return Boolean(accessToken);
+}
 
-export function onUnauthorized(fn) { unauthorizedHandler = fn; }
+export function onUnauthorized(fn) {
+  unauthorizedHandler = fn;
+}
 
 export function newIdempotencyKey(prefix = 'web') {
-  const rand = (globalThis.crypto && crypto.randomUUID)
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const rand =
+    globalThis.crypto && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return `${prefix}-${rand}`;
 }
 
@@ -57,11 +63,17 @@ async function refreshSession() {
         body: JSON.stringify({ refresh_token: refreshToken }),
       });
       let payload;
-      try { payload = await res.json(); } catch { throw new ApiError(-1, '刷新令牌失败', null, res.status); }
+      try {
+        payload = await res.json();
+      } catch {
+        throw new ApiError(-1, '刷新令牌失败', null, res.status);
+      }
       if (payload.code !== 0) throw new ApiError(payload.code, payload.message, payload.data, res.status);
       setTokens(payload.data.access_token, payload.data.refresh_token);
       return payload.data;
-    })().finally(() => { refreshing = null; });
+    })().finally(() => {
+      refreshing = null;
+    });
   }
   return refreshing;
 }
@@ -74,6 +86,7 @@ async function oneShot(method, path, body, headers) {
   try {
     res = await fetch(path, {
       method,
+      ...(path === '/api/health' && AbortSignal.timeout ? { signal: AbortSignal.timeout(4500) } : {}),
       headers: finalHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
@@ -83,7 +96,9 @@ async function oneShot(method, path, body, headers) {
   const text = await res.text();
   let payload = null;
   if (text) {
-    try { payload = JSON.parse(text); } catch {
+    try {
+      payload = JSON.parse(text);
+    } catch {
       throw new ApiError(-1, '服务响应格式异常', text, res.status);
     }
   }
@@ -107,7 +122,11 @@ export async function request(method, path, { body, idempotent = false, headers 
   try {
     return await oneShot(method, path, body, finalHeaders);
   } catch (err) {
-    if (err instanceof ApiError && (err.status === 401 || [40101, 40102, 40103].includes(err.code))) {
+    if (
+      !path.startsWith('/api/auth/log') &&
+      err instanceof ApiError &&
+      (err.status === 401 || [40101, 40102, 40103].includes(err.code))
+    ) {
       try {
         await refreshSession();
         return await oneShot(method, path, body, finalHeaders);
@@ -143,7 +162,12 @@ export async function download(path, filename) {
   const res = await fetch(path, { headers });
   if (!res.ok) {
     let message = `下载失败（HTTP ${res.status}）`;
-    try { const p = await res.json(); message = p.message || message; } catch { /* ignore */ }
+    try {
+      const p = await res.json();
+      message = p.message || message;
+    } catch {
+      /* ignore */
+    }
     throw new ApiError(res.status, message, null, res.status);
   }
   const blob = await res.blob();

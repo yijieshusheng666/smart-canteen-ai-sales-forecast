@@ -1,22 +1,16 @@
 from __future__ import annotations
 
 import secrets
-import threading
+from ..database import lock_writes
 from datetime import datetime, timedelta
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import config, models, security
-from ..common import BizError, audit, now, round_money, slot_bounds
+from ..common import BizError, audit, now, rules_for, round_money, slot_bounds
 from ..deps import ensure_canteen_scope
-from . import menu_service
-
-# 单进程内的下单/核销临界区。生产多实例部署时由数据库条件更新与分布式锁保证，
-# 数据库条件更新（reserved_qty 原子累加）本身已能防止超卖。
-CREATE_LOCK = threading.RLock()
-PICKUP_LOCK = threading.RLock()
-
+from . import gateway, menu_service
 
 # ---------------------------------------------------------------------------
 # 公共辅助
@@ -25,10 +19,10 @@ def _menu_items_for_dish(db: Session, menu_id: int, dish_id: int) -> list[models
     return db.query(models.MenuItem).filter_by(menu_id=menu_id, dish_id=dish_id).all()
 
 
-def release_reserved(db: Session, menu_id: int | None, dish_id: int, qty: int) -> None:
+def release_reserved(db: Session, menu_id: int | None, dish_id: int, qty: int, stall_id: int) -> None:
     """释放预占份数（取消、超时、退款）。"""
     left = qty
-    for item in _menu_items_for_dish(db, menu_id, dish_id):
+    for item in db.query(models.MenuItem).filter_by(menu_id=menu_id, dish_id=dish_id, stall_id=stall_id):
         if left <= 0:
             break
         take = min(left, item.reserved_qty or 0)
@@ -36,10 +30,10 @@ def release_reserved(db: Session, menu_id: int | None, dish_id: int, qty: int) -
         left -= take
 
 
-def commit_sold(db: Session, menu_id: int | None, dish_id: int, qty: int) -> None:
+def commit_sold(db: Session, menu_id: int | None, dish_id: int, qty: int, stall_id: int) -> None:
     """核销时把预占转为已售。"""
     left = qty
-    for item in _menu_items_for_dish(db, menu_id, dish_id):
+    for item in db.query(models.MenuItem).filter_by(menu_id=menu_id, dish_id=dish_id, stall_id=stall_id):
         if left <= 0:
             break
         reserved = item.reserved_qty or 0
@@ -49,19 +43,20 @@ def commit_sold(db: Session, menu_id: int | None, dish_id: int, qty: int) -> Non
         left -= take
     if left > 0:
         # 历史/异常订单没有预占记录时，直接计入已售
-        for item in _menu_items_for_dish(db, menu_id, dish_id):
+        for item in db.query(models.MenuItem).filter_by(menu_id=menu_id, dish_id=dish_id, stall_id=stall_id):
             item.sold_qty = (item.sold_qty or 0) + left
             break
 
 
-def user_no_show_block(db: Session, user: models.AppUser) -> bool:
-    since = now() - timedelta(days=config.NO_SHOW_BLOCK_DAYS)
+def user_no_show_block(db: Session, user: models.AppUser, canteen, rules) -> bool:
+    since = now().date() - timedelta(days=rules["block_days"])
     count = db.query(models.OrderMain).filter(
         models.OrderMain.user_id == user.id,
         models.OrderMain.status == "NO_SHOW",
-        models.OrderMain.created_at >= since,
+        models.OrderMain.canteen_id == canteen.id,
+        models.OrderMain.serve_date > since,
     ).count()
-    return count >= config.NO_SHOW_LIMIT
+    return count >= rules["no_show_limit"]
 
 
 def _check_menu_orderable(menu: models.Menu, slot: str) -> None:
@@ -100,86 +95,91 @@ def _user_dish_qty(db: Session, user_id: int, menu_id: int, dish_id: int) -> int
 # 下单
 # ---------------------------------------------------------------------------
 def create_order(db: Session, user: models.AppUser, payload, request) -> models.OrderMain:
-    with CREATE_LOCK:
-        menu = db.get(models.Menu, payload.menu_id)
-        if not menu:
-            raise BizError(40401, "菜单不存在")
-        menu_service.advance_menu_status(db, menu)
-        _check_menu_orderable(menu, payload.pickup_slot)
+    menu = db.get(models.Menu, payload.menu_id)
+    if not menu:
+        raise BizError(40401, "菜单不存在")
+    menu_service.advance_menu_status(db, menu)
+    _check_menu_orderable(menu, payload.pickup_slot)
 
-        canteen = db.get(models.Canteen, menu.canteen_id)
-        if not canteen or canteen.status != "ACTIVE":
-            raise BizError(42204, "食堂暂停营业")
+    canteen = db.get(models.Canteen, menu.canteen_id)
+    if not canteen or canteen.status != "ACTIVE":
+        raise BizError(42204, "食堂暂停营业")
 
-        if user_no_show_block(db, user):
-            raise BizError(42205, "近七日内未取餐次数过多，预订权限受限")
+    rules = rules_for(canteen)
+    if user_no_show_block(db, user, canteen, rules):
+        raise BizError(42205, f"近{rules['block_days']}日内未取餐次数过多，预订权限受限")
 
-        # 合并重复菜品
-        merged: dict[int, int] = {}
-        for it in payload.items:
-            if it.qty <= 0:
-                raise BizError(40001, "菜品份数必须大于零")
-            merged[it.dish_id] = merged.get(it.dish_id, 0) + it.qty
-        if not merged:
-            raise BizError(40001, "订单至少包含一个菜品")
+    # 合并重复菜品
+    merged = {}
+    totals = {}
+    for it in payload.items:
+        if it.qty <= 0:
+            raise BizError(40001, "菜品份数必须大于零")
+        key = (it.dish_id, it.stall_id)
+        merged[key] = merged.get(key, 0) + it.qty
+        totals[it.dish_id] = totals.get(it.dish_id, 0) + it.qty
+    if not merged:
+        raise BizError(40001, "订单至少包含一个菜品")
 
-        # 时段容量
-        from ..common import slot_capacity
-        capacity = slot_capacity(db, menu.canteen_id, payload.pickup_slot)
-        if capacity <= 0:
-            raise BizError(42206, "该时段未配置容量")
-        if _slot_reserved_count(db, menu.id, payload.pickup_slot) + 1 > capacity:
-            raise BizError(42207, "该取餐时段已满，请选择相邻时段")
+    # 时段容量
+    from ..common import slot_capacity
+    capacity = slot_capacity(db, menu.canteen_id, payload.pickup_slot)
+    if capacity <= 0:
+        raise BizError(42206, "该时段未配置容量")
+    if _slot_reserved_count(db, menu.id, payload.pickup_slot) + 1 > capacity:
+        raise BizError(42207, "该取餐时段已满，请选择相邻时段")
 
-        order_items: list[models.OrderItem] = []
-        total = 0.0
-        for dish_id, qty in merged.items():
-            menu_items = _menu_items_for_dish(db, menu.id, dish_id)
-            if not menu_items:
-                raise BizError(42208, f"菜品 {dish_id} 不在本菜单")
-            item = menu_items[0]
-            dish = item.dish
-            if dish.status != "ACTIVE" or item.status != "SELLING":
-                raise BizError(42209, f"菜品「{dish.name}」已售罄或停售")
-            if _user_dish_qty(db, user.id, menu.id, dish_id) + qty > config.MAX_QTY_PER_DISH_PER_USER:
-                raise BizError(42203, f"菜品「{dish.name}」超出单用户限购份数")
-            # 原子预占：仅当剩余可售份数足够时更新成功，杜绝负库存（AC-03）
-            affected = db.query(models.MenuItem).filter(
-                models.MenuItem.id == item.id,
-                models.MenuItem.planned_qty - models.MenuItem.sold_qty - models.MenuItem.reserved_qty >= qty,
-            ).update(
-                {models.MenuItem.reserved_qty: models.MenuItem.reserved_qty + qty},
-                synchronize_session=False,
-            )
-            if not affected:
-                raise BizError(42201, f"菜品「{dish.name}」余量不足")
-            amount = round_money(dish.price * qty)
-            total += amount
-            order_items.append(models.OrderItem(
-                dish_id=dish_id, qty=qty, unit_price=dish.price, amount=amount,
-            ))
-
-        order = models.OrderMain(
-            order_no=_unique_order_no(db),
-            user_id=user.id,
-            canteen_id=menu.canteen_id,
-            menu_id=menu.id,
-            serve_date=menu.serve_date,
-            meal_type=menu.meal_type,
-            pickup_slot=payload.pickup_slot,
-            note=(payload.note or "")[:128],
-            amount=round_money(total),
-            status="UNPAID",
+    order_items: list[models.OrderItem] = []
+    total = round_money(0)
+    for (dish_id, stall_id), qty in merged.items():
+        menu_items = _menu_items_for_dish(db, menu.id, dish_id)
+        if stall_id is not None:
+            menu_items = [i for i in menu_items if i.stall_id == stall_id]
+        if len(menu_items) > 1:
+            raise BizError(40001, "请选择菜品所属档口")
+        if not menu_items:
+            raise BizError(42208, f"菜品 {dish_id} 不在本菜单")
+        item = menu_items[0]
+        dish = item.dish
+        if dish.status != "ACTIVE" or item.status != "SELLING":
+            raise BizError(42209, f"菜品「{dish.name}」已售罄或停售")
+        if _user_dish_qty(db, user.id, menu.id, dish_id) + totals[dish_id] > rules["max_qty"]:
+            raise BizError(42203, f"菜品「{dish.name}」超出单用户限购份数")
+        # 原子预占：仅当剩余可售份数足够时更新成功，杜绝负库存（AC-03）
+        affected = db.query(models.MenuItem).filter(
+            models.MenuItem.id == item.id,
+            models.MenuItem.planned_qty - models.MenuItem.sold_qty - models.MenuItem.reserved_qty >= qty,
+        ).update(
+            {models.MenuItem.reserved_qty: models.MenuItem.reserved_qty + qty},
+            synchronize_session=False,
         )
-        order.items = order_items
-        db.add(order)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        db.refresh(order)
-        return order
+        if not affected:
+            raise BizError(42201, f"菜品「{dish.name}」余量不足")
+        price = item.promo_price or dish.price
+        amount = round_money(price * qty)
+        total += amount
+        order_items.append(models.OrderItem(
+            dish_id=dish_id, qty=qty, stall_id=item.stall_id, is_promo=bool(item.promo_price),
+            unit_price=price, amount=amount,
+        ))
+
+    order = models.OrderMain(
+        order_no=_unique_order_no(db),
+        user_id=user.id,
+        canteen_id=menu.canteen_id,
+        menu_id=menu.id,
+        serve_date=menu.serve_date,
+        meal_type=menu.meal_type,
+        pickup_slot=payload.pickup_slot,
+        note=(payload.note or "")[:128],
+        amount=round_money(total),
+        expires_at=now()+timedelta(minutes=rules["unpaid_minutes"]),
+        status="UNPAID",
+    )
+    order.items = order_items
+    db.add(order)
+    db.flush()
+    return order
 
 
 def _unique_order_no(db: Session) -> str:
@@ -205,11 +205,19 @@ def pay_order(db: Session, user: models.AppUser, order_id: int, channel: str, re
         raise BizError(40001, "支付渠道不合法")
     if order.status != "UNPAID":
         raise BizError(42210, "订单当前状态不可支付")
-    if now() > order.created_at + timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES):
+    if now() > (order.expires_at or order.created_at + timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES)):
         close_order(db, order)
         db.commit()
         raise BizError(42211, "订单已超时关闭，请重新下单")
 
+    if not config.DEMO_MODE:
+        existing = db.query(models.PaymentTransaction).filter_by(order_id=order.id, status="PENDING").first()
+        if existing:
+            if existing.channel != channel:
+                raise BizError(40910, "请先完成已发起的支付或等待支付单关闭", http_status=409)
+            return {"payment_no": existing.payment_no, "channel": channel,
+                    "channel_label": config.PAY_CHANNEL_LABELS[channel], "order_no": order.order_no,
+                    "amount": existing.amount, "status": "PENDING"}
     payment_no = "PAY" + datetime.now().strftime("%Y%m%d%H%M%S") + secrets.token_hex(3).upper()
     callback_id = "CB" + secrets.token_hex(8).upper()
     payment = models.PaymentTransaction(
@@ -218,25 +226,20 @@ def pay_order(db: Session, user: models.AppUser, order_id: int, channel: str, re
     )
     db.add(payment)
     order.pay_channel = channel
-    db.commit()
-
-    sign = security.sign_callback(payment_no, callback_id, "SUCCESS", round_money(order.amount), channel)
-    return {
-        "payment_no": payment_no,
-        "channel": channel,
-        "channel_label": config.PAY_CHANNEL_LABELS.get(channel, channel),
-        "amount": round_money(order.amount),
-        "order_no": order.order_no,
-        # 演示环境用该回调体模拟支付渠道的异步通知（AC-22 可重复投递）
-        "mock_callback": {
-            "payment_no": payment_no,
-            "callback_id": callback_id,
-            "status": "SUCCESS",
-            "amount": round_money(order.amount),
-            "channel": channel,
-            "sign": sign,
-        },
+    db.flush()
+    result = {
+        "payment_no": payment_no, "channel": channel,
+        "channel_label": config.PAY_CHANNEL_LABELS[channel],
+        "amount": payment.amount, "order_no": order.order_no,
+        "status": "PENDING",
     }
+    if config.DEMO_MODE:
+        result["mock_callback"] = {
+            "payment_no": payment_no, "callback_id": callback_id,
+            "status": "SUCCESS", "amount": payment.amount, "channel": channel,
+            "sign": security.sign_callback(payment_no, callback_id, "SUCCESS", payment.amount, channel),
+        }
+    return result
 
 
 def handle_payment_callback(db: Session, payload, request) -> dict:
@@ -245,9 +248,12 @@ def handle_payment_callback(db: Session, payload, request) -> dict:
     ):
         raise BizError(40003, "回调验签失败", http_status=400)
 
+    lock_writes(db)
     payment = db.query(models.PaymentTransaction).filter_by(payment_no=payload.payment_no).first()
     if not payment:
         raise BizError(40401, "支付流水不存在")
+    if payload.amount != payment.amount or payload.channel != payment.channel:
+        raise BizError(40004, "回调金额或渠道与支付单不一致", http_status=400)
     if payment.callback_id == payload.callback_id:
         order = db.get(models.OrderMain, payment.order_id)
         return {"payment_no": payment.payment_no, "order_status": order.status, "idempotent": True}
@@ -257,8 +263,8 @@ def handle_payment_callback(db: Session, payload, request) -> dict:
 
     order = db.get(models.OrderMain, payment.order_id)
     if payload.status == "SUCCESS":
-        if round(float(payload.amount), 2) != round(float(payment.amount), 2):
-            raise BizError(40004, "回调金额与支付单不一致", http_status=400)
+        if payment.status != "PENDING" or now() >= (order.expires_at or order.created_at + timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES)):
+            raise BizError(42211, "支付单已失效，请核对渠道流水")
         if order.status != "UNPAID":
             raise BizError(42212, "订单状态已变更，支付回调未生效")
         order.status = "PAID"
@@ -310,7 +316,7 @@ def close_order(db: Session, order: models.OrderMain) -> None:
     if order.status != "UNPAID":
         return
     for item in order.items:
-        release_reserved(db, order.menu_id, item.dish_id, item.qty)
+        release_reserved(db, order.menu_id, item.dish_id, item.qty, item.stall_id)
     order.status = "CLOSED"
     order.updated_at = now()
     for payment in db.query(models.PaymentTransaction).filter_by(order_id=order.id, status="PENDING"):
@@ -334,13 +340,11 @@ def cancel_order(db: Session, user: models.AppUser, order_id: int, refund_items,
     if order.status == "UNPAID":
         close_order(db, order)
         audit(db, user, "ORDER_CANCEL", "order", order.id, {"refund": 0, "type": "unpaid"}, request)
-        db.commit()
+        db.flush()
         return {"order_id": order.id, "status": order.status, "refund_amount": 0}
 
     if order.status not in ("PAID", "PREPARING", "READY"):
         raise BizError(42213, "订单当前状态不可取消")
-    if order.status == "COMPLETED":
-        raise BizError(42214, "已核销订单原则上不退款")
     menu = db.get(models.Menu, order.menu_id) if order.menu_id else None
     if menu and now() >= menu.cutoff_at:
         raise BizError(42202, "已到截单时间，不可取消订单")
@@ -355,26 +359,36 @@ def cancel_order(db: Session, user: models.AppUser, order_id: int, refund_items,
         for ri in refund_items:
             refund_map[ri.dish_id] = refund_map.get(ri.dish_id, 0) + ri.qty
         for dish_id, qty in refund_map.items():
-            target = next((i for i in items if i.dish_id == dish_id), None)
-            if not target or qty <= 0 or qty > target.qty:
+            available = sum(i.qty for i in items if i.dish_id == dish_id)
+            if qty <= 0 or qty > available:
                 raise BizError(40001, "退款明细不合法")
-        full = all(refund_map.get(i.dish_id, 0) >= i.qty for i in items)
+        full = sum(refund_map.values()) == sum(i.qty for i in items)
     else:
         full = True
 
-    refund_amount = 0.0
-    for item in items:
-        qty = item.qty if full else refund_map.get(item.dish_id, 0)
+    refund_amount = round_money(0)
+    remaining = refund_map.copy()
+    for item in sorted(items, key=lambda i: i.id):
+        qty = item.qty if full else min(item.qty, remaining.get(item.dish_id, 0))
+        if not full and qty:
+            remaining[item.dish_id] -= qty
         if qty <= 0:
             continue
         refund_amount += round_money(item.unit_price * qty)
-        release_reserved(db, order.menu_id, item.dish_id, qty)
+        release_reserved(db, order.menu_id, item.dish_id, qty, item.stall_id)
         if qty >= item.qty:
             db.delete(item)
         else:
             item.qty -= qty
             item.amount = round_money(item.unit_price * item.qty)
 
+    payments = db.query(models.PaymentTransaction).filter_by(order_id=order.id, status="SUCCESS").all()
+    if not config.DEMO_MODE:
+        if len(payments) != 1:
+            raise BizError(42231, "未匹配唯一支付流水，请人工核对")
+        gateway.refund(payments[0], refund_amount)
+    for payment in payments:
+        payment.refunded_amount = (payment.refunded_amount or 0) + refund_amount
     if full:
         order.status = "REFUNDED"
         order.amount = 0
@@ -389,7 +403,7 @@ def cancel_order(db: Session, user: models.AppUser, order_id: int, refund_items,
         "items": refund_map if not full else "ALL",
         "original_amount": round_money(order.amount + refund_amount),
     }, request)
-    db.commit()
+    db.flush()
     return {
         "order_id": order.id,
         "status": order.status,
@@ -403,20 +417,21 @@ def cancel_order(db: Session, user: models.AppUser, order_id: int, refund_items,
 # 定时任务辅助
 # ---------------------------------------------------------------------------
 def close_expired_orders(db: Session) -> int:
+    lock_writes(db)
     threshold = now() - timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES)
     orders = db.query(models.OrderMain).filter(
         models.OrderMain.status == "UNPAID",
-        models.OrderMain.created_at < threshold,
+        (models.OrderMain.expires_at <= now()) | ((models.OrderMain.expires_at.is_(None)) & (models.OrderMain.created_at < threshold)),
     ).all()
     for order in orders:
         close_order(db, order)
-    if orders:
-        db.commit()
+    db.commit()
     return len(orders)
 
 
 def mark_no_shows(db: Session) -> int:
     """取餐时段结束后仍未核销的订单标记为未取餐（SRS 4.2）。"""
+    lock_writes(db)
     menus = db.query(models.Menu).filter(models.Menu.status == "SERVING").all()
     count = 0
     for menu in menus:
@@ -436,6 +451,5 @@ def mark_no_shows(db: Session) -> int:
                     order.user.credit_score = max(0, (order.user.credit_score or 100) - 10)
                 audit(db, None, "ORDER_NO_SHOW", "order", order.id, {}, None)
                 count += 1
-    if count:
-        db.commit()
+    db.commit()
     return count

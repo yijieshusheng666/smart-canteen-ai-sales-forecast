@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
-from .. import config, models
-from ..common import BizError, audit, now, parse_slot, slot_bounds
+from .. import config, models, security
+from ..common import BizError, audit, rules_for, now, parse_slot
 from ..deps import ensure_canteen_scope
+from ..database import lock_writes
 
 
 def advance_menu_status(db: Session, menu: models.Menu, at: datetime | None = None) -> bool:
@@ -24,17 +25,18 @@ def advance_menu_status(db: Session, menu: models.Menu, at: datetime | None = No
     return changed
 
 
-def default_cutoff(serve_date: date, meal_type: str) -> datetime:
+def default_cutoff(serve_date: date, meal_type: str, minutes=config.CUTOFF_MINUTES_BEFORE_SLOT) -> datetime:
     slots = config.MEAL_SLOTS.get(meal_type) or []
     if not slots:
         raise BizError(40001, "餐次无可用取餐时段")
     start_t, _ = parse_slot(slots[0])
     first_start = datetime.combine(serve_date, start_t)
-    return first_start - timedelta(minutes=config.CUTOFF_MINUTES_BEFORE_SLOT)
+    return first_start - timedelta(minutes=minutes)
 
 
 def publish_menu(db: Session, user: models.AppUser, payload, request) -> models.Menu:
     ensure_canteen_scope(user, payload.canteen_id)
+    lock_writes(db)
     if payload.meal_type not in config.MEAL_TYPES:
         raise BizError(40001, "餐次不合法")
     if payload.serve_date < date.today():
@@ -47,7 +49,7 @@ def publish_menu(db: Session, user: models.AppUser, payload, request) -> models.
         raise BizError(40401, "食堂不存在或已停用")
 
     publish_at = payload.publish_at or now()
-    cutoff_at = payload.cutoff_at or default_cutoff(payload.serve_date, payload.meal_type)
+    cutoff_at = payload.cutoff_at or default_cutoff(payload.serve_date, payload.meal_type, rules_for(canteen)["cutoff_minutes"])
     if cutoff_at <= publish_at:
         raise BizError(40001, "截单时间必须晚于发布时间")
 
@@ -87,11 +89,13 @@ def publish_menu(db: Session, user: models.AppUser, payload, request) -> models.
         dish = db.get(models.Dish, it.dish_id)
         if not dish or dish.status != "ACTIVE":
             raise BizError(40001, f"菜品 {it.dish_id} 不存在或已停用")
+        if it.promo_price and it.promo_price >= dish.price:
+            raise BizError(40001, "促销价必须低于原价")
         if it.planned_qty < 0:
             raise BizError(40001, "计划份数不能为负数")
         db.add(models.MenuItem(
             menu_id=menu.id, stall_id=it.stall_id, dish_id=it.dish_id,
-            planned_qty=it.planned_qty, status="SELLING",
+            planned_qty=it.planned_qty, promo_price=it.promo_price, status="SELLING",
         ))
     advance_menu_status(db, menu)
     audit(db, user, action, "menu", menu.id, detail, request)
@@ -113,20 +117,28 @@ def advance_menu_on_read(db: Session, menu: models.Menu) -> None:
 
 def serve_menu(db: Session, user: models.AppUser, menu_id: int, request) -> models.Menu:
     """菜品上架 / 开餐：状态进入 SERVING，已支付订单转为待取餐（SRS 4.2）。"""
+    lock_writes(db)
     menu = db.get(models.Menu, menu_id)
     if not menu:
         raise BizError(40401, "菜单不存在")
     ensure_canteen_scope(user, menu.canteen_id)
     if menu.status not in ("PREPARING", "SERVING"):
         raise BizError(40905, "菜单尚未进入备餐阶段，无法开餐", http_status=409)
+    is_admin = "CANTEEN_ADMIN" in security.roles_from_mask(user.role_mask)
+    if not is_admin and not any(item.stall_id==user.stall_id for item in menu.items):
+        raise BizError(40303,"本菜单无所属档口",http_status=403)
     menu.status = "SERVING"
     for item in menu.items:
-        if item.status == "OFF_SHELF":
+        if item.status == "OFF_SHELF" and (is_admin or item.stall_id==user.stall_id):
             item.status = "SELLING"
-    db.query(models.OrderMain).filter(
+    orders = db.query(models.OrderMain).filter(
         models.OrderMain.menu_id == menu.id,
         models.OrderMain.status.in_(("PAID", "PREPARING")),
-    ).update({models.OrderMain.status: "READY", models.OrderMain.updated_at: now()},
+    )
+    if not is_admin:
+        orders = orders.filter(~models.OrderMain.items.any(
+            (models.OrderItem.stall_id!=user.stall_id) | models.OrderItem.stall_id.is_(None)))
+    orders.update({models.OrderMain.status: "READY", models.OrderMain.updated_at: now()},
              synchronize_session=False)
     audit(db, user, "MENU_SERVE", "menu", menu.id, {}, request)
     db.commit()
@@ -140,7 +152,7 @@ def update_menu_item_status(db: Session, user: models.AppUser, item_id: int, sta
     if not item:
         raise BizError(40401, "菜单明细不存在")
     ensure_canteen_scope(user, item.menu.canteen_id)
-    if user.stall_id and item.stall_id != user.stall_id:
+    if "CANTEEN_ADMIN" not in security.roles_from_mask(user.role_mask) and item.stall_id != user.stall_id:
         raise BizError(40303, "只能更新本档口菜品状态", http_status=403)
     if status not in config.MENU_ITEMS_STATUS:
         raise BizError(40001, "菜品状态不合法")

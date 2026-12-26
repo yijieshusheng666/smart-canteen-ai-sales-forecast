@@ -3,7 +3,14 @@ const store = require('../../utils/store.js');
 const { num, mealLabel, todayISO, fmtDateTime, statusClass } = require('../../utils/util.js');
 
 const STATUS_RANK = {
-  MENU_PUBLISHED: -1, ORDERING: 0, CUTOFF: 1, FORECASTING: 2, PREPARING: 3, SERVING: 4, SETTLED: 8, REVIEWED: 9,
+  MENU_PUBLISHED: -1,
+  ORDERING: 0,
+  CUTOFF: 1,
+  FORECASTING: 2,
+  PREPARING: 3,
+  SERVING: 4,
+  SETTLED: 8,
+  REVIEWED: 9,
 };
 const ACTIVE_STATUS = ['PREPARING', 'SERVING', 'FORECASTING', 'CUTOFF', 'ORDERING'];
 
@@ -58,8 +65,10 @@ Page({
       const db = b.serve_date === today ? -1 : 0;
       if (da !== db) return da - db;
       if (a.serve_date !== b.serve_date) return b.serve_date.localeCompare(a.serve_date);
-      return (STATUS_RANK[a.status] === undefined ? 5 : STATUS_RANK[a.status])
-        - (STATUS_RANK[b.status] === undefined ? 5 : STATUS_RANK[b.status]);
+      return (
+        (STATUS_RANK[a.status] === undefined ? 5 : STATUS_RANK[a.status]) -
+        (STATUS_RANK[b.status] === undefined ? 5 : STATUS_RANK[b.status])
+      );
     });
   },
 
@@ -86,7 +95,7 @@ Page({
           statusLabel: menu.status_label,
           statusCls: statusClass(menu.status),
           cutoff: fmtDateTime(menu.cutoff_at),
-          canServe: menu.status === 'PREPARING',
+          canServe: ['PREPARING', 'SERVING'].includes(menu.status),
           serving: menu.status === 'SERVING',
         },
       });
@@ -100,16 +109,20 @@ Page({
     try {
       const [planData, viewData] = await Promise.all([
         api.get('/api/prep-plans', { menu_id: menu.id }),
-        api.get('/api/menus/today', {
-          canteen_id: menu.canteen_id,
-          serve_date: menu.serve_date,
-          meal_type: menu.meal_type,
-        }).catch(() => ({ menus: [] })),
+        api
+          .get('/api/menus/today', {
+            canteen_id: menu.canteen_id,
+            serve_date: menu.serve_date,
+            meal_type: menu.meal_type,
+          })
+          .catch(() => ({ menus: [] })),
       ]);
       const view = (viewData.menus || [])[0];
       const itemMap = {};
       ((view && view.stalls) || []).forEach((s) => {
-        s.items.forEach((i) => { itemMap[`${i.stall_id}-${i.dish_id}`] = i; });
+        s.items.forEach((i) => {
+          itemMap[`${i.stall_id}-${i.dish_id}`] = i;
+        });
       });
       this.renderPlans(planData, itemMap);
     } catch (err) {
@@ -128,7 +141,7 @@ Page({
     });
     const rows = stats.map(({ p, item, planned, remaining, done }) => {
       const pct = planned > 0 ? Math.round((done / planned) * 100) : 0;
-      const state = remaining === 0 ? 'soldout' : (planned > 0 && remaining / planned <= 0.1 ? 'warn' : '');
+      const state = remaining === 0 ? 'soldout' : planned > 0 && remaining / planned <= 0.1 ? 'warn' : '';
       return {
         key: `${p.stall_id}-${p.dish_id}`,
         dishName: p.dish_name,
@@ -188,7 +201,7 @@ Page({
         statusLabel: menu.status_label,
         statusCls: statusClass(menu.status),
         cutoff: fmtDateTime(menu.cutoff_at),
-        canServe: menu.status === 'PREPARING',
+        canServe: ['PREPARING', 'SERVING'].includes(menu.status),
         serving: menu.status === 'SERVING',
       },
       loading: true,
@@ -226,8 +239,12 @@ Page({
     this.setData({ sheetShow: false });
   },
 
-  onWasteQty(e) { this.setData({ wasteQty: e.detail.value }); },
-  onWasteWeight(e) { this.setData({ wasteWeight: e.detail.value }); },
+  onWasteQty(e) {
+    this.setData({ wasteQty: e.detail.value });
+  },
+  onWasteWeight(e) {
+    this.setData({ wasteWeight: e.detail.value });
+  },
 
   async submitWaste() {
     if (this.data.busy) return;

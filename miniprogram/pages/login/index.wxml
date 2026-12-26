@@ -40,16 +40,16 @@
 
       <view class="field">
         <text class="label">校园账号</text>
-        <input class="input" placeholder="例如 diner01" value="{{uid}}" bindinput="onUid" />
+        <input class="input" placeholder="输入账号" value="{{uid}}" bindinput="onUid" />
       </view>
       <view class="field">
         <text class="label">密码</text>
-        <input class="input" password placeholder="演示密码 123456" value="{{password}}" bindinput="onPassword" bindconfirm="onLogin" />
+        <input class="input" password placeholder="输入密码" value="{{password}}" bindinput="onPassword" bindconfirm="onLogin" />
       </view>
 
       <view class="btn btn-lg btn-block {{busy ? 'disabled' : ''}}" bindtap="onLogin">{{busy ? '登录中…' : '登录'}}</view>
 
-      <view class="demo">
+      <view class="demo" wx:if="{{demo.length}}">
         <view class="demo-title">演示账号（密码均为 123456）</view>
         <view class="demo-grid">
           <view class="demo-chip" wx:for="{{demo}}" wx:key="uid" data-uid="{{item.uid}}" bindtap="onDemo">
@@ -75,7 +75,7 @@
       <view class="link" bindtap="backToLogin">返回登录</view>
     </view>
 
-    <view class="server">
+    <view class="server" wx:if="{{isDev}}">
       <view class="server-toggle" bindtap="toggleServer">
         <text>服务地址</text>
         <text class="url">{{baseUrl}}</text>
@@ -90,6 +90,6 @@
       </view>
     </view>
 
-    <view class="footnote">演示环境使用本地账号模拟校园统一身份认证。预测结果仅作为备餐参考，不构成经营强制指令。管理端（报表、预测、对账）请使用网页版。</view>
+    <view class="footnote"><text wx:if="{{demo.length}}">演示环境使用模拟支付与校园卡。</text>预测结果仅作为备餐参考，不构成经营强制指令。管理端（报表、预测、对账）请使用网页版。</view>
   </view>
 </view>

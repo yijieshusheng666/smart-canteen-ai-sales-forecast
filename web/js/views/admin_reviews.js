@@ -1,111 +1,100 @@
 import { api } from '../api.js';
-import {
-  icon,
-  esc, fmtDateTime, statusBadge, stars, toast, openModal, setBusy, emptyState,
-  renderPager, pct,
-} from '../ui.js';
+import { esc, fmtDateTime, pct, toast, setBusy, renderPager } from '../ui.js';
+import { desk, photo, panel, selectRows, line, message, action, total } from '../layout.js';
 
-const st = { root: null, ctx: null, page: 1, size: 20, status: '', data: null };
-const REVIEW_TABS = [['', '全部评价'], ['PENDING_REVIEW', '待审核'], ['APPROVED', '已展示']];
+const stars = (score) =>
+  `<span class="stars" aria-label="${score}分">${'★'.repeat(Math.round(score))}${'☆'.repeat(5 - Math.round(score))}</span>`;
+const labels = { APPROVED: '已公开', HIDDEN: '已屏蔽', PENDING_REVIEW: '待审核' };
+const templates = [
+  '感谢您的反馈，我们会继续优化口味。',
+  '已将建议转交档口，后续会跟进改进。',
+  '您的意见已记录，谢谢。',
+];
 
-export async function renderAdminReviews(root, ctx) {
-  st.root = root;
-  st.ctx = ctx;
-  root.innerHTML = `
-    <div class="page-head">
-      <div><h1>评价处理</h1><div class="desc">评价按菜品与档口汇总，低分自动提醒。含敏感词的内容需审核后展示，管理员回复同样经过审核。</div></div>
-      <div class="page-actions">
-        <button class="btn btn-ghost" id="rv-refresh">${icon('refresh')}刷新</button>
-      </div>
-    </div>
-    <div class="tabs mb-16" id="rv-tabs">
-      ${REVIEW_TABS.map(([v, l]) => `<button class="tab ${v === st.status ? 'active' : ''}" data-status="${v}">${l}</button>`).join('')}
-    </div>
-    <div id="rv-stage"><div class="skeleton" style="height:224px"></div></div>`;
-  document.getElementById('rv-refresh').addEventListener('click', () => load(1));
-  document.getElementById('rv-tabs').addEventListener('click', (e) => {
-    const t = e.target.closest('[data-status]');
-    if (!t || t.dataset.status === st.status) return;
-    st.status = t.dataset.status;
-    document.querySelectorAll('#rv-tabs .tab').forEach((x) => x.classList.toggle('active', x === t));
-    load(1);
-  });
-  await load(1);
-}
-
-async function load(page = 1) {
-  st.page = page;
-  const stage = document.getElementById('rv-stage');
-  try {
-    st.data = await api.get('/api/reviews', { page, size: st.size, status: st.status || undefined });
-    render();
-  } catch (err) {
-    stage.innerHTML = `<div class="card">${emptyState('加载失败', err.message, '!')}</div>`;
+export async function renderAdminReviews(root) {
+  let filter = '';
+  async function load(page = 1) {
+    const d = await api.get('/api/reviews', { page, size: 20, status: filter });
+    const count = total(d.summary, (i) => i.count);
+    const avg = count ? total(d.summary, (i) => i.avg_score * i.count) / count : 0;
+    const tabs = `<div class="chips">${[
+      ['', '全部'],
+      ['PENDING_REVIEW', '待审核'],
+      ['APPROVED', '已公开'],
+      ['HIDDEN', '已屏蔽'],
+    ]
+      .map(([k, t]) => `<button data-filter="${k}" aria-pressed="${filter === k}">${t}</button>`)
+      .join('')}</div>`;
+    const rows = d.list
+      .map(
+        (r) => `<article class="pad" style="border-bottom:1px solid var(--line)" data-select="${r.id}">
+      <div class="spread small"><span>${esc(r.account)} · ${fmtDateTime(r.created_at)}</span>
+      <span class="badge ${r.status === 'APPROVED' ? 'badge-green' : r.status === 'HIDDEN' ? 'badge-gray' : 'badge-amber'}">${labels[r.status]}</span></div>
+      <div class="inline mt-8">${photo(r)}<div style="min-width:110px"><b>${esc(r.dish_name)}</b><br>${stars(r.avg_score)}</div><div style="border-left:1px solid var(--line);padding-left:15px;overflow-wrap:anywhere">${esc(r.content || '仅评分')}${r.reply ? `<p class="small muted">回复 · ${esc(r.reply)}</p>` : ''}</div></div></article>`,
+      )
+      .join('');
+    root.innerHTML = desk(
+      [
+        [
+          '综合评分',
+          avg ? avg.toFixed(1) + ' / 5.0 <span class="stars">★</span>' : '—',
+          count + ' 条公开评价',
+        ],
+        ['待审核评价', d.pending + ' 条', '命中敏感词后转人工审核'],
+        ['低分预警', d.low_score_alerts.length + ' 道', '平均评分低于 ' + d.low_score_threshold + ' 分'],
+      ],
+      panel(
+        '就餐者评价流',
+        (rows || message('暂无符合条件的评价')) + '<div class="pagination" id="rv-pager"></div>',
+        tabs,
+      ),
+      '评价审核与回复',
+      message('请选择一条评价'),
+    );
+    renderPager(root.querySelector('#rv-pager'), page, d.total, d.size, load);
+    root.querySelectorAll('[data-filter]').forEach(
+      (b) =>
+        (b.onclick = () => {
+          filter = b.dataset.filter;
+          load();
+        }),
+    );
+    selectRows(root, (id) => {
+      const r = d.list.find((i) => i.id === id);
+      const side = root.querySelector('.side-body');
+      side.innerHTML = `<div class="inset"><b>${esc(r.account + ' · ' + r.dish_name)}</b> ${stars(r.avg_score)}<p class="mt-8">${esc(r.content)}</p></div>
+        <h3 class="mt-16">审核操作</h3><div class="tools mt-12"><label><input type="radio" name="decision" value="APPROVED" ${r.status !== 'HIDDEN' ? 'checked' : ''}> 通过并公开</label><label><input type="radio" name="decision" value="HIDDEN" ${r.status === 'HIDDEN' ? 'checked' : ''}> 屏蔽隐藏</label></div><hr class="rule">
+        <label class="field">快捷回复<textarea class="textarea" maxlength="500" placeholder="输入回复，留空只审核">${esc(r.reply)}</textarea></label>
+        <div class="chips">${['感谢反馈', '改进优化', '已记录'].map((t, i) => `<button data-copy="${i}">${t}</button>`).join('')}</div>`;
+      const text = side.querySelector('textarea');
+      side.querySelectorAll('[data-copy]').forEach(
+        (b) =>
+          (b.onclick = () => {
+            text.value = templates[b.dataset.copy];
+          }),
+      );
+      root.querySelector('.side-foot')?.remove();
+      side.insertAdjacentHTML(
+        'afterend',
+        `<div class="side-foot">${action('submit-review', '提交审核并回复', true)}</div>`,
+      );
+      root.querySelector('#submit-review').onclick = async (e) => {
+        const btn = e.target;
+        setBusy(btn, true);
+        try {
+          await api.post(`/api/reviews/${id}/reply`, {
+            content: text.value.trim(),
+            decision: side.querySelector('input:checked').value,
+          });
+          toast('审核结果已保存', 'success');
+          await load(page);
+        } catch (err) {
+          toast(err.message, 'error');
+          setBusy(btn, false);
+        }
+      };
+    });
+    root.querySelector('[data-select]')?.click();
   }
-}
-
-function render() {
-  const d = st.data;
-  const stage = document.getElementById('rv-stage');
-  // 待审核的排最前（当前页内排序）
-  const list = [...d.list].sort((a, b) => (b.status === 'PENDING_REVIEW' ? 1 : 0) - (a.status === 'PENDING_REVIEW' ? 1 : 0));
-  stage.innerHTML = `
-    ${d.low_score_alerts?.length ? `<div class="verify-result fail mb-16">
-      <h4>${icon('alert')}低分提醒（均分低于 ${d.low_score_threshold}）</h4>
-      <div class="small">${d.low_score_alerts.map((s) => `${esc(s.dish_name)}（均分 ${s.avg_score}，${s.count} 条）`).join('；')}</div>
-    </div>` : ''}
-    <div class="grid grid-3 mb-16">
-      ${(d.summary || []).slice(0, 6).map((s) => `<div class="stat ${s.low ? 'red' : ''}">
-        <div class="label">${esc(s.dish_name)}</div>
-        <div class="value">${s.avg_score}<small>/ 5</small></div>
-        <div class="foot">${s.count} 条评价 · ${stars(s.avg_score)}</div>
-      </div>`).join('') || '<div class="stat"><div class="label">评价汇总</div><div class="value">—</div><div class="foot">暂无数据</div></div>'}
-    </div>
-    <div class="card">
-      <div class="card-head"><h3>评价列表</h3><span class="hint">共 ${d.total} 条 · 待审核的排最前</span></div>
-      <div class="card-body">
-        ${list.length ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>菜品 / 档口</th><th class="num">均分</th><th>内容</th><th>状态</th><th>回复</th><th>时间</th><th class="actions">操作</th></tr></thead>
-          <tbody>${list.map((r) => `<tr class="${r.status === 'PENDING_REVIEW' ? 'row-warn' : ''}">
-            <td><b>${esc(r.dish_name)}</b><div class="tiny muted">${esc(r.stall_name || '')}</div></td>
-            <td class="num">${stars(r.avg_score)}<div class="tiny muted">${r.avg_score}</div></td>
-            <td class="small cell-text">${esc(r.content || '—')}</td>
-            <td>${r.status === 'APPROVED' ? '<span class="badge badge-green">已展示</span>' : '<span class="badge badge-amber">待审核</span>'}</td>
-            <td class="small">${r.reply ? esc(r.reply) : '<span class="muted">—</span>'}</td>
-            <td class="tiny muted">${esc(fmtDateTime(r.created_at))}</td>
-            <td class="actions"><button class="btn btn-ghost btn-sm" data-reply="${r.id}" data-dish="${esc(r.dish_name)}">回复</button></td>
-          </tr>`).join('')}</tbody>
-        </table></div>` : emptyState('暂无评价', '就餐者取餐完成后可以评分与留言。', '星')}
-      </div>
-      <div class="pagination" id="rv-pager"></div>
-    </div>`;
-  renderPager(document.getElementById('rv-pager'), d.page, d.total, d.size, (p) => load(p));
-  stage.querySelectorAll('[data-reply]').forEach((b) => {
-    b.addEventListener('click', () => openReply(Number(b.dataset.reply), b.dataset.dish));
-  });
-}
-
-function openReply(id, dishName) {
-  const modal = openModal({
-    title: `回复评价 · ${dishName}`,
-    body: `<div class="field"><label>回复内容</label>
-      <textarea class="textarea" id="reply-content" maxlength="500" placeholder="感谢反馈，我们会持续改进…"></textarea>
-      <span class="hint">回复内容将经过敏感词过滤，进入审核流程。</span></div>`,
-    footer: `<button class="btn btn-ghost" data-act="cancel">取消</button><button class="btn" id="reply-save">提交回复</button>`,
-  });
-  modal.root.querySelector('[data-act="cancel"]').addEventListener('click', modal.close);
-  modal.root.querySelector('#reply-save').addEventListener('click', async (e) => {
-    const content = modal.root.querySelector('#reply-content').value.trim();
-    if (!content) { toast('请输入回复内容', 'warn'); return; }
-    setBusy(e.target, true, '提交中…');
-    try {
-      await api.post(`/api/reviews/${id}/reply`, { content });
-      toast('回复已提交', 'success');
-      modal.close();
-      await load(st.page);
-    } catch (err) {
-      toast(err.message, 'error');
-      setBusy(e.target, false);
-    }
-  });
+  await load();
 }

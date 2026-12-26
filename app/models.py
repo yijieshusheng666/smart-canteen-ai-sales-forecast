@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 
 from sqlalchemy import (
     JSON, Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, Text,
@@ -15,6 +15,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from .database import Base
+from .money import Money
 
 
 class Canteen(Base):
@@ -24,6 +25,7 @@ class Canteen(Base):
     campus_id = Column(String(32), nullable=False)
     open_hours = Column(JSON, default=dict)
     status = Column(String(16), default="ACTIVE")
+    rules = Column(JSON, default=dict)
     stalls = relationship("Stall", back_populates="canteen")
 
 
@@ -42,7 +44,7 @@ class Dish(Base):
     id = Column(Integer, primary_key=True)
     name = Column(String(64), nullable=False)
     category = Column(String(32), nullable=False)
-    price = Column(Float, nullable=False)
+    price = Column(Money, nullable=False)
     image_url = Column(String(256), default="")
     taste_tags = Column(JSON, default=list)
     status = Column(String(16), default="ACTIVE")  # ACTIVE / INACTIVE
@@ -84,6 +86,8 @@ class MenuItem(Base):
     menu_id = Column(Integer, ForeignKey("menu.id"), nullable=False)
     stall_id = Column(Integer, ForeignKey("stall.id"), nullable=False)
     dish_id = Column(Integer, ForeignKey("dish.id"), nullable=False)
+    promo_price = Column(Money, nullable=True)
+    prepared_qty = Column(Integer, default=0)
     planned_qty = Column(Integer, default=0)
     sold_qty = Column(Integer, default=0)
     reserved_qty = Column(Integer, default=0)
@@ -119,7 +123,8 @@ class OrderMain(Base):
     meal_type = Column(String(16), nullable=False)
     pickup_slot = Column(String(32), nullable=False)
     note = Column(String(128), default="")
-    amount = Column(Float, default=0)
+    amount = Column(Money, default=0)
+    expires_at = Column(DateTime)
     pay_channel = Column(String(16), nullable=True)
     status = Column(String(16), default="UNPAID")
     created_at = Column(DateTime, default=datetime.now)
@@ -135,8 +140,10 @@ class OrderItem(Base):
     order_id = Column(Integer, ForeignKey("order_main.id"), nullable=False)
     dish_id = Column(Integer, ForeignKey("dish.id"), nullable=False)
     qty = Column(Integer, nullable=False)
-    unit_price = Column(Float, nullable=False)
-    amount = Column(Float, nullable=False)
+    stall_id = Column(Integer, ForeignKey("stall.id"))
+    is_promo = Column(Boolean, default=False)
+    unit_price = Column(Money, nullable=False)
+    amount = Column(Money, nullable=False)
     order = relationship("OrderMain", back_populates="items")
     dish = relationship("Dish")
 
@@ -166,10 +173,11 @@ class ForecastTask(Base):
 
 class ForecastResult(Base):
     __tablename__ = "forecast_result"
-    __table_args__ = (UniqueConstraint("task_id", "dish_id", name="uq_forecast_result"),)
+    __table_args__ = (UniqueConstraint("task_id", "stall_id", "dish_id", name="uq_forecast_result"),)
     id = Column(Integer, primary_key=True)
     task_id = Column(Integer, ForeignKey("forecast_task.id"), nullable=False)
     dish_id = Column(Integer, ForeignKey("dish.id"), nullable=False)
+    stall_id = Column(Integer, ForeignKey("stall.id"))
     pred_qty = Column(Integer, default=0)
     lower_bound = Column(Integer, default=0)
     upper_bound = Column(Integer, default=0)
@@ -181,11 +189,13 @@ class ForecastResult(Base):
 
 class FeatureDaily(Base):
     __tablename__ = "feature_daily"
-    __table_args__ = (UniqueConstraint("stat_date", "canteen_id", "dish_id", name="uq_feature_daily"),)
+    __table_args__ = (UniqueConstraint("stat_date", "canteen_id", "meal_type", "stall_id", "dish_id", name="uq_feature_daily"),)
     id = Column(Integer, primary_key=True)
     stat_date = Column(Date, nullable=False)
     canteen_id = Column(Integer, ForeignKey("canteen.id"), nullable=False)
     dish_id = Column(Integer, ForeignKey("dish.id"), nullable=False)
+    meal_type = Column(String(16))
+    stall_id = Column(Integer, ForeignKey("stall.id"))
     feature_json = Column(JSON, default=dict)
     source_version = Column(String(32), default="daily-v1")
 
@@ -231,6 +241,7 @@ class InventoryBatch(Base):
     __tablename__ = "inventory_batch"
     id = Column(Integer, primary_key=True)
     material_id = Column(Integer, ForeignKey("material.id"), nullable=False)
+    canteen_id = Column(Integer, ForeignKey("canteen.id"))
     batch_no = Column(String(32), nullable=False)
     qty = Column(Float, default=0)
     unit = Column(String(16), default="kg")
@@ -243,6 +254,7 @@ class PurchaseSuggestion(Base):
     __tablename__ = "purchase_suggestion"
     id = Column(Integer, primary_key=True)
     material_id = Column(Integer, ForeignKey("material.id"), nullable=False)
+    canteen_id = Column(Integer, ForeignKey("canteen.id"))
     suggest_qty = Column(Float, default=0)
     basis_json = Column(JSON, default=dict)
     status = Column(String(16), default="PENDING")  # PENDING / SUBMITTED
@@ -301,8 +313,9 @@ class PaymentTransaction(Base):
     order_id = Column(Integer, ForeignKey("order_main.id"), nullable=False)
     order_no = Column(String(32), nullable=False)
     channel = Column(String(16), nullable=False)
-    amount = Column(Float, nullable=False)
+    amount = Column(Money, nullable=False)
     status = Column(String(16), default="PENDING")  # PENDING / SUCCESS / FAILED / REFUNDED
+    refunded_amount = Column(Money, default=0)
     callback_id = Column(String(64), unique=True, nullable=True)
     created_at = Column(DateTime, default=datetime.now)
     paid_at = Column(DateTime, nullable=True)
@@ -316,3 +329,45 @@ class IdempotencyRecord(Base):
     endpoint = Column(String(128), nullable=False)
     response_json = Column(JSON, default=dict)
     created_at = Column(DateTime, default=datetime.now)
+
+
+class LoginSession(Base):
+    __tablename__ = "login_session"
+    id = Column(String(48), primary_key=True)
+    user_id = Column(Integer, ForeignKey("app_user.id"), nullable=False)
+    last_activity = Column(DateTime, nullable=False, index=True)
+
+
+class ModelJob(Base):
+    __tablename__ = "model_job"
+    id = Column(Integer, primary_key=True)
+    canteen_id = Column(Integer, ForeignKey("canteen.id"), nullable=False)
+    kind = Column(String(16), nullable=False)
+    days = Column(Integer)
+    status = Column(String(16), default="QUEUED", index=True)
+    result = Column(JSON)
+    created_at = Column(DateTime, default=datetime.now)
+    finished_at = Column(DateTime)
+
+
+class Supplier(Base):
+    __tablename__ = "supplier"
+    __table_args__ = (UniqueConstraint("canteen_id", "name", name="uq_supplier"),)
+    id = Column(Integer, primary_key=True)
+    canteen_id = Column(Integer, ForeignKey("canteen.id"), nullable=False)
+    name = Column(String(64), nullable=False)
+    contact = Column(String(100), default="")
+    active = Column(Boolean, default=True)
+    materials = relationship("Material", secondary="supplier_material")
+
+
+class SupplierMaterial(Base):
+    __tablename__ = "supplier_material"
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), primary_key=True)
+    material_id = Column(Integer, ForeignKey("material.id"), primary_key=True)
+
+
+class ModerationPolicy(Base):
+    __tablename__ = "moderation_policy"
+    id = Column(Integer, primary_key=True)
+    words = Column(JSON, nullable=False)

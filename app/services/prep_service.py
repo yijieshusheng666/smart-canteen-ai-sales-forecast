@@ -6,9 +6,11 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import config, models
-from ..common import BizError, audit, now, round_money
+from ..common import BizError, audit, now
+from ..database import lock_writes
+from decimal import Decimal
+from ..money import round_money
 from ..deps import ensure_canteen_scope
-from . import menu_service
 
 
 def _latest_forecast(db: Session, menu: models.Menu) -> models.ForecastTask | None:
@@ -27,6 +29,7 @@ def _recipe(db: Session, dish_id: int) -> list[dict]:
 
 
 def _material_requirements(db: Session, plans: list[models.PrepPlan], confirmed_only: bool) -> list[dict]:
+    cid = db.get(models.Menu, plans[0].menu_id).canteen_id if plans else None
     agg: dict[int, float] = {}
     lacking: list[str] = []
     for plan in plans:
@@ -48,7 +51,7 @@ def _material_requirements(db: Session, plans: list[models.PrepPlan], confirmed_
         if not material:
             continue
         stock = db.query(func.coalesce(func.sum(models.InventoryBatch.qty), 0)).filter(
-            models.InventoryBatch.material_id == mid
+            models.InventoryBatch.canteen_id == cid, models.InventoryBatch.material_id == mid
         ).scalar() or 0
         rows.append({
             "material_id": mid,
@@ -66,6 +69,8 @@ def generate_prep_plans(db: Session, user: models.AppUser, menu_id: int, confirm
     if not menu:
         raise BizError(40401, "菜单不存在")
     ensure_canteen_scope(user, menu.canteen_id)
+    if menu.status in ("SETTLED","REVIEWED"):
+        raise BizError(42223,"菜单已结算，不可修改备餐计划")
     if menu.status == "MENU_PUBLISHED":
         raise BizError(42222, "菜单尚未开放预订，无法生成备餐计划")
     if confirm and menu.status == "SERVING":
@@ -74,13 +79,13 @@ def generate_prep_plans(db: Session, user: models.AppUser, menu_id: int, confirm
     task = _latest_forecast(db, menu)
     if not task:
         raise BizError(42224, "尚未生成预测结果，无法生成备餐计划")
-    result_map = {r.dish_id: r for r in task.results}
+    result_map = {(r.stall_id, r.dish_id): r for r in task.results}
 
     plans: list[models.PrepPlan] = []
     existing = {p.id: p for p in db.query(models.PrepPlan).filter_by(menu_id=menu.id).all()}
     existing_by_key = {(p.stall_id, p.dish_id): p for p in existing.values()}
     for item in menu.items:
-        result = result_map.get(item.dish_id)
+        result = result_map.get((item.stall_id, item.dish_id))
         if not result:
             continue
         final_qty = result.adjusted_qty if result.adjusted_qty is not None else result.pred_qty
@@ -110,7 +115,7 @@ def generate_prep_plans(db: Session, user: models.AppUser, menu_id: int, confirm
     else:
         audit(db, user, "PREP_DRAFT", "menu", menu.id, {"plans": len(plans)}, request)
 
-    db.commit()
+    db.flush()
     requirements, lacking = _material_requirements(db, plans, confirmed_only=confirm)
     return {
         "menu_id": menu.id,
@@ -133,22 +138,24 @@ def list_prep_plans(db: Session, menu_id: int, stall_id: int | None = None) -> l
 # ---------------------------------------------------------------------------
 # 库存
 # ---------------------------------------------------------------------------
-def material_stock(db: Session, material_id: int) -> float:
-    value = db.query(func.coalesce(func.sum(models.InventoryBatch.qty), 0)).filter(
-        models.InventoryBatch.material_id == material_id
-    ).scalar()
-    return float(value or 0)
-
-
-def material_stock_map(db: Session) -> dict[int, float]:
+def material_stock_map(db: Session, canteen_id: int) -> dict[int, float]:
     rows = db.query(models.InventoryBatch.material_id,
-                    func.coalesce(func.sum(models.InventoryBatch.qty), 0)).group_by(
+                    func.coalesce(func.sum(models.InventoryBatch.qty), 0)).filter_by(canteen_id=canteen_id).group_by(
         models.InventoryBatch.material_id).all()
     return {int(r[0]): float(r[1] or 0) for r in rows}
 
 
-def inventory_alerts(db: Session) -> list[dict]:
-    stock_map = material_stock_map(db)
+def supplier_names(db, canteen_id):
+    names = {}
+    for s in db.query(models.Supplier).filter_by(canteen_id=canteen_id, active=True):
+        for material in s.materials:
+            names.setdefault(material.id, []).append(s.name)
+    return {key: "、".join(values) for key, values in names.items()}
+
+
+def inventory_alerts(db: Session, canteen_id: int) -> list[dict]:
+    stock_map = material_stock_map(db, canteen_id)
+    suppliers = supplier_names(db, canteen_id)
     materials = db.query(models.Material).all()
     rows = []
     for m in materials:
@@ -162,7 +169,7 @@ def inventory_alerts(db: Session) -> list[dict]:
                 "safety_stock": round(m.safety_stock or 0, 3),
                 "gap": round((m.safety_stock or 0) - stock, 3),
                 "category": m.category,
-                "supplier": m.supplier,
+                "supplier": suppliers.get(m.id, ""),
                 "message": f"{m.name} 库存低于安全库存，请及时补货",
             })
     return rows
@@ -190,6 +197,7 @@ def outbound_for_menu(db: Session, user: models.AppUser, menu_id: int, request) 
     for req in requirements:
         need = req["required_qty"]
         batches = db.query(models.InventoryBatch).filter(
+            models.InventoryBatch.canteen_id == menu.canteen_id,
             models.InventoryBatch.material_id == req["material_id"],
             models.InventoryBatch.qty > 0,
         ).order_by(models.InventoryBatch.inbound_at.asc(), models.InventoryBatch.id.asc()).all()
@@ -212,8 +220,8 @@ def outbound_for_menu(db: Session, user: models.AppUser, menu_id: int, request) 
     audit(db, user, "INVENTORY_OUTBOUND", "menu", menu.id, {
         "requirements": len(requirements), "shortages": shortages, "dishes_without_recipe": lacking,
     }, request)
-    db.commit()
-    alerts = inventory_alerts(db)
+    db.flush()
+    alerts = inventory_alerts(db, menu.canteen_id)
     return {
         "menu_id": menu.id,
         "deducted": details,
@@ -226,7 +234,7 @@ def outbound_for_menu(db: Session, user: models.AppUser, menu_id: int, request) 
 def _future_forecast_demand(db: Session, canteen_id: int, days: int = 3) -> tuple[dict[int, float], list[str]]:
     """未来 N 日预测需求（按菜单配方展开到原料）。"""
     start = date.today()
-    end = start + timedelta(days=days)
+    end = start + timedelta(days=days-1)
     tasks = db.query(models.ForecastTask).filter(
         models.ForecastTask.canteen_id == canteen_id,
         models.ForecastTask.serve_date >= start,
@@ -250,17 +258,25 @@ def _future_forecast_demand(db: Session, canteen_id: int, days: int = 3) -> tupl
 
 
 def build_purchase_suggestions(db: Session, canteen_id: int) -> list[models.PurchaseSuggestion]:
-    stock_map = material_stock_map(db)
+    lock_writes(db)
+    stock_map = material_stock_map(db, canteen_id)
+    suppliers = supplier_names(db, canteen_id)
     demand, used_days = _future_forecast_demand(db, canteen_id, config.PURCHASE_FORECAST_DAYS)
     materials = db.query(models.Material).all()
     in_transit_rows = db.query(
         models.PurchaseSuggestion.material_id,
         func.coalesce(func.sum(models.PurchaseSuggestion.suggest_qty), 0),
-    ).filter(models.PurchaseSuggestion.status == "SUBMITTED").group_by(
+    ).filter(models.PurchaseSuggestion.canteen_id == canteen_id, models.PurchaseSuggestion.status == "SUBMITTED").group_by(
         models.PurchaseSuggestion.material_id).all()
     in_transit = {int(r[0]): float(r[1] or 0) for r in in_transit_rows}
 
-    existing = {s.material_id: s for s in db.query(models.PurchaseSuggestion).filter_by(status="PENDING").all()}
+    existing = {s.material_id: s for s in db.query(models.PurchaseSuggestion).filter_by(canteen_id=canteen_id, status="PENDING").all()}
+    prices = {}
+    last = db.query(models.PurchaseSuggestion.material_id, func.max(models.PurchaseSuggestion.id)).filter_by(
+        canteen_id=canteen_id, status="SUBMITTED").group_by(models.PurchaseSuggestion.material_id)
+    for submitted in db.query(models.PurchaseSuggestion).filter(
+            models.PurchaseSuggestion.id.in_([idx for _,idx in last])):
+        prices[submitted.material_id] = (submitted.basis_json or {}).get("unit_price")
     suggestions: list[models.PurchaseSuggestion] = []
     for m in materials:
         stock = stock_map.get(m.id, 0)
@@ -273,12 +289,13 @@ def build_purchase_suggestions(db: Session, canteen_id: int) -> list[models.Purc
             "in_transit": round(transit, 3),
             "safety_stock": round(m.safety_stock or 0, 3),
             "forecast_days": used_days,
-            "supplier": m.supplier,
+            "supplier": suppliers.get(m.id, ""),
+            "unit_price":prices.get(m.id),
             "category": m.category,
         }
         row = existing.get(m.id)
         if not row:
-            row = models.PurchaseSuggestion(material_id=m.id, suggest_qty=round(suggest, 3), basis_json=basis)
+            row = models.PurchaseSuggestion(canteen_id=canteen_id, material_id=m.id, suggest_qty=round(suggest, 3), basis_json=basis)
             db.add(row)
         else:
             row.suggest_qty = round(suggest, 3)
@@ -288,19 +305,24 @@ def build_purchase_suggestions(db: Session, canteen_id: int) -> list[models.Purc
     return suggestions
 
 
-def submit_purchase_suggestion(db: Session, user: models.AppUser, suggestion_id: int, qty: float, request) -> models.PurchaseSuggestion:
+def submit_purchase_suggestion(db: Session, user: models.AppUser, suggestion_id: int, qty: float, request, unit_price=None) -> models.PurchaseSuggestion:
+    lock_writes(db)
     row = db.get(models.PurchaseSuggestion, suggestion_id)
     if not row:
         raise BizError(40401, "采购建议不存在")
+    ensure_canteen_scope(user, row.canteen_id)
     if qty < 0:
         raise BizError(40001, "采购数量不能为负数")
+    if row.status != "PENDING":
+        raise BizError(40906, "该申请已提交", http_status=409)
     before = row.suggest_qty
     row.suggest_qty = round(qty, 3)
+    row.basis_json = {**(row.basis_json or {}), "unit_price":str(unit_price) if unit_price else None,
+        "estimated_amount":str(round_money(Decimal(str(row.suggest_qty))*unit_price)) if unit_price else None}
     row.status = "SUBMITTED"
     audit(db, user, "PURCHASE_SUBMIT", "purchase_suggestion", row.id,
           {"before": before, "after": row.suggest_qty, "material_id": row.material_id}, request)
-    db.commit()
-    db.refresh(row)
+    db.flush()
     return row
 
 
@@ -313,6 +335,8 @@ def record_waste(db: Session, user: models.AppUser, menu_item_id: int, leftover_
     if not item:
         raise BizError(40401, "菜单明细不存在")
     ensure_canteen_scope(user, item.menu.canteen_id)
+    if user.stall_id and user.stall_id != item.stall_id:
+        raise BizError(40303, "超出本档口数据范围", http_status=403)
     if leftover_qty < 0 or leftover_weight < 0:
         raise BizError(40001, "剩余份数与重量不能为负数")
     if leftover_qty > (item.planned_qty or 0):

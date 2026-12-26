@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from .. import config, models
 from ..common import BizError, audit, now, slot_bounds
 
-SALES_STATUSES = ("PAID", "PREPARING", "READY", "COMPLETED")
+SALES_STATUSES = ("PAID", "PREPARING", "READY", "COMPLETED", "NO_SHOW")
 
 
 def _sales_items(db: Session, canteen_id: int, d: date):
@@ -51,11 +51,12 @@ def _forecast_map(db: Session, canteen_id: int, d: date) -> dict[int, dict]:
         models.ForecastTask.status == "SUCCESS",
     ).order_by(models.ForecastTask.id.asc()).all()
     out: dict[int, dict] = {}
-    for task in tasks:
+    for task in {t.meal_type: t for t in tasks}.values():
         for r in task.results:
+            prev = out.get(r.dish_id, {})
             out[r.dish_id] = {
-                "pred_qty": r.pred_qty,
-                "final_qty": r.adjusted_qty if r.adjusted_qty is not None else r.pred_qty,
+                "pred_qty": prev.get("pred_qty", 0) + r.pred_qty,
+                "final_qty": prev.get("final_qty", 0) + (r.adjusted_qty if r.adjusted_qty is not None else r.pred_qty),
                 "model_version": task.model_version,
                 "fallback": (task.model_version or "").startswith("rule-fallback"),
                 "task_id": task.id,
@@ -96,7 +97,7 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
     for dish_id, dish_name, qty, amount in sales:
         seen_dish_ids.add(dish_id)
         qty = int(qty or 0)
-        amount = float(amount or 0)
+        amount = amount or 0
         w = waste.get(dish_id, {"leftover_qty": 0, "leftover_weight": 0.0})
         leftover = int(w["leftover_qty"])
         base = qty + leftover
@@ -160,7 +161,7 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
     )
     meals = [{
         "meal_type": m, "meal_label": config.MEAL_LABELS.get(m, m),
-        "orders": int(c or 0), "amount": round(float(a or 0), 2),
+        "orders": int(c or 0), "amount": round(a or 0, 2),
     } for m, c, a in meal_rows]
 
     # 档口出餐效率与准时取餐率
@@ -168,15 +169,11 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
     if pickups:
         order_ids = [o.id for _, o in pickups]
         rows = (
-            db.query(models.OrderItem.order_id, models.MenuItem.stall_id, models.Stall.name,
+            db.query(models.OrderItem.order_id, models.OrderItem.stall_id, models.Stall.name,
                      func.sum(models.OrderItem.qty))
-            .join(models.MenuItem, models.MenuItem.dish_id == models.OrderItem.dish_id)
-            .join(models.Menu, models.Menu.id == models.MenuItem.menu_id)
-            .join(models.Stall, models.Stall.id == models.MenuItem.stall_id)
-            .filter(models.OrderItem.order_id.in_(order_ids),
-                    models.Menu.serve_date == d,
-                    models.Menu.canteen_id == canteen_id)
-            .group_by(models.OrderItem.order_id, models.MenuItem.stall_id, models.Stall.name)
+            .join(models.Stall, models.Stall.id == models.OrderItem.stall_id)
+            .filter(models.OrderItem.order_id.in_(order_ids))
+            .group_by(models.OrderItem.order_id, models.OrderItem.stall_id, models.Stall.name)
             .all()
         )
         pickup_by_order = {o.id: rec for rec, o in pickups}
@@ -219,7 +216,7 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
         .all()
     )
     slots = [{
-        "slot": s, "orders": int(c or 0), "amount": round(float(a or 0), 2),
+        "slot": s, "orders": int(c or 0), "amount": round(a or 0, 2),
     } for s, c, a in slot_rows]
 
     # 用户复购与流失
@@ -268,7 +265,7 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
         ).scalar()
         trend.append({
             "date": day.isoformat(),
-            "amount": round(float(row[0] or 0), 2),
+            "amount": round(row[0] or 0, 2),
             "orders": int(row[1] or 0),
             "qty": int(qty_row or 0),
         })
@@ -282,11 +279,25 @@ def daily_report(db: Session, canteen_id: int, d: date) -> dict:
         # 当日营业尚未结束，销量不完整，预测偏差暂不作为结论指标
         forecast_wmape = None
 
-    completed = [o for _, o in pickups]
     on_time_count = sum(1 for rec, o in pickups if _slot_ok(o, rec.verified_at))
     waste_alerts = [r for r in dish_rows if r["waste_rate"] > config.WASTE_ALERT_RATIO and r["leftover_qty"] > 0]
 
+    oi, o, mi, w = models.OrderItem, models.OrderMain, models.MenuItem, models.WasteRecord
+    revenue = db.query(oi.stall_id, models.Stall.name, func.sum(oi.amount), func.sum(oi.qty),
+        func.count(o.id.distinct())).select_from(oi).join(o,o.id==oi.order_id).join(
+        models.Stall,models.Stall.id==oi.stall_id).filter(o.canteen_id==canteen_id, o.serve_date==d,
+        o.status.in_(SALES_STATUSES)).group_by(oi.stall_id,models.Stall.name).order_by(oi.stall_id)
+    leftovers = dict(db.query(mi.stall_id,func.sum(w.leftover_qty)).select_from(mi).join(
+        w,w.menu_item_id==mi.id).join(models.Menu,models.Menu.id==mi.menu_id).filter(
+        models.Menu.canteen_id==canteen_id,models.Menu.serve_date==d).group_by(mi.stall_id).all())
+    by_stall = []
+    for sid, name, amount, qty, count in revenue:
+        remains = leftovers.get(sid)
+        by_stall.append({"name":name, "amount":amount, "qty":qty,
+            "pickup_rate":stall_map.get(sid,{}).get("pickup_orders",0)/count if count else None,
+            "waste_rate":remains/(remains+qty) if remains is not None and qty else None})
     return {
+        "stall_sales": by_stall,
         "date": d.isoformat(),
         "canteen_id": canteen_id,
         "summary": {

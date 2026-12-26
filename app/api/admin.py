@@ -5,7 +5,7 @@ from datetime import date
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
-from .. import config, models, security
+from .. import models, security
 from ..common import BizError, audit, ok, paginate
 from ..database import get_db
 from ..deps import require_perm
@@ -42,7 +42,21 @@ def update_roles(user_id: int, payload: RoleUpdateIn, request: Request,
     if mask == 0:
         raise BizError(40001, "至少保留一个角色")
     before = security.roles_from_mask(target.role_mask)
+    if "canteen_id" in payload.model_fields_set:
+        target.canteen_id = payload.canteen_id
+    if "stall_id" in payload.model_fields_set:
+        target.stall_id = payload.stall_id
+    if set(payload.roles) & {"CANTEEN_ADMIN", "PREP", "STOREKEEPER"}:
+        if not target.canteen_id or not db.get(models.Canteen, target.canteen_id):
+            raise BizError(40001, "请选择所属食堂")
+    if "PREP" in payload.roles:
+        stall = db.get(models.Stall, target.stall_id) if target.stall_id else None
+        if not stall or stall.canteen_id != target.canteen_id or stall.status != "ACTIVE":
+            raise BizError(40001, "请选择所属食堂的有效档口")
+    else:
+        target.stall_id = None
     target.role_mask = mask
+    db.query(models.LoginSession).filter_by(user_id=target.id).delete()
     audit(db, user, "ROLE_CHANGE", "app_user", target.id,
           {"before": before, "after": payload.roles}, request)
     db.commit()

@@ -7,16 +7,20 @@
 - 输出：点估计 + 80% 置信区间；上限/下限即乐观/保守备餐量。
 - 兜底：模型服务不可用时回退「近四周同星期均值」，model_version 以 rule-fallback 标识。
 """
+
 from __future__ import annotations
 
 import json
-import math
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from ..database import singleton, lock_writes
 import random
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from statistics import mean, pstdev
 
 import joblib
-from sqlalchemy import func
+from sqlalchemy import func, Integer
 from sqlalchemy.orm import Session
 
 from .. import config, models
@@ -24,25 +28,67 @@ from ..common import BizError, audit, now
 from . import menu_service
 
 FEATURE_NAMES = [
-    "weekday", "is_weekend", "is_holiday", "is_adjusted_workday", "is_exam_week",
-    "is_school_event", "days_to_holiday", "temp_high", "temp_low", "precip_prob",
-    "last7_mean", "last14_mean", "last28_mean", "same_weekday_last_week",
-    "price", "price_vs_category", "is_new", "is_promo",
+    "weekday",
+    "is_weekend",
+    "is_holiday",
+    "is_adjusted_workday",
+    "is_exam_week",
+    "is_school_event",
+    "days_to_holiday",
+    "temp_high",
+    "temp_low",
+    "precip_prob",
+    "last7_mean",
+    "last14_mean",
+    "last28_mean",
+    "same_weekday_last_week",
+    "price",
+    "price_vs_category",
+    "is_new",
+    "is_promo",
 ]
 
 
 # ---------------------------------------------------------------------------
 # 外部数据（天气、校历）——外部接口未接入时使用确定性模拟/缓存数据
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=4)
+def _weather_file(path, mtime):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def weather_for(d: date) -> dict:
+    if config.WEATHER_FILE:
+        path = Path(config.WEATHER_FILE)
+        try:
+            from math import isfinite
+
+            data = _weather_file(path, path.stat().st_mtime_ns).get(d.isoformat())
+            if isinstance(data, dict) and all(
+                isfinite(data[k]) for k in ("temp_low", "temp_high", "precip_prob")
+            ):
+                return {**data, "condition": str(data.get("condition", "实测")), "source": "file"}
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
+            pass
+    if not config.DEMO_MODE or config.WEATHER_FILE:
+        return {
+            "condition": "缺测",
+            "temp_low": None,
+            "temp_high": None,
+            "precip_prob": None,
+            "source": "missing",
+        }
+    return mock_weather(d)
+
+
+def mock_weather(d):
     rng = random.Random(f"weather-{d.isoformat()}")
-    base_low = {1: 0, 2: 2, 3: 7, 4: 13, 5: 18, 6: 22,
-                7: 25, 8: 24, 9: 19, 10: 13, 11: 7, 12: 2}[d.month]
+    base_low = {1: 0, 2: 2, 3: 7, 4: 13, 5: 18, 6: 22, 7: 25, 8: 24, 9: 19, 10: 13, 11: 7, 12: 2}[d.month]
     low = base_low + rng.randint(-3, 3)
     high = low + rng.randint(6, 12)
     cond = rng.choices(["晴", "多云", "阴", "小雨", "中雨"], weights=[35, 30, 15, 15, 5])[0]
     precip = {"晴": 0, "多云": 10, "阴": 25, "小雨": 70, "中雨": 90}[cond]
-    return {"condition": cond, "temp_low": low, "temp_high": high, "precip_prob": precip}
+    return {"source": "mock", "condition": cond, "temp_low": low, "temp_high": high, "precip_prob": precip}
 
 
 def calendar_features(d: date) -> dict:
@@ -72,97 +118,96 @@ def calendar_features(d: date) -> dict:
 # ---------------------------------------------------------------------------
 # 特征构建
 # ---------------------------------------------------------------------------
-def load_sales(db: Session, canteen_id: int) -> dict[tuple[date, int], int]:
-    rows = (
-        db.query(models.OrderMain.serve_date, models.OrderItem.dish_id,
-                 func.sum(models.OrderItem.qty))
-        .join(models.OrderItem, models.OrderItem.order_id == models.OrderMain.id)
+@dataclass(frozen=True)
+class Sale:
+    qty: int
+    price: float
+    promo: bool
+
+
+# One time series per meal, stall and dish. Unknown legacy stalls stay unassigned.
+Unit = tuple[str, int, int]
+
+
+def unit_name(unit):
+    return "_".join(map(str, unit))
+
+
+def load_sales(db: Session, canteen_id: int, before: date | None = None) -> dict[Unit, dict[date, Sale]]:
+    o, i = models.OrderMain, models.OrderItem
+    keys = (o.meal_type, i.stall_id, i.dish_id, o.serve_date)
+    q = (
+        db.query(*keys, func.sum(i.qty), func.sum(i.amount), func.max(i.is_promo.cast(Integer)))
+        .join(i, i.order_id == o.id)
         .filter(
-            models.OrderMain.canteen_id == canteen_id,
-            models.OrderMain.serve_date.isnot(None),
-            models.OrderMain.status.in_(("PAID", "PREPARING", "READY", "COMPLETED")),
+            o.canteen_id == canteen_id,
+            i.stall_id.isnot(None),
+            o.serve_date.isnot(None),
+            o.status.in_(("PAID", "PREPARING", "READY", "COMPLETED")),
         )
-        .group_by(models.OrderMain.serve_date, models.OrderItem.dish_id)
-        .all()
     )
-    return {(r[0], r[1]): int(r[2] or 0) for r in rows}
+    if before:
+        q = q.filter(o.serve_date < before)
+    sales = {}
+    for meal, stall, dish, day, qty, amount, promo in q.group_by(*keys).order_by(o.serve_date):
+        if qty:
+            sales.setdefault((meal, stall, dish), {})[day] = Sale(qty, float(amount / qty), bool(promo))
+    return sales
 
 
-def _series(sales: dict[tuple[date, int], int], dish_id: int) -> dict[date, int]:
-    return {d: q for (d, did), q in sales.items() if did == dish_id}
+def _series(history):
+    return {day: sale.qty for day, sale in history.items()}
 
 
-def _window_mean(series: dict[date, int], d: date, days: int) -> float:
-    total = sum(series.get(d - timedelta(days=i), 0) for i in range(1, days + 1))
-    return total / days
+def _window_mean(series, d, days):
+    return sum(series.get(d - timedelta(days=i), 0) for i in range(1, days + 1)) / days
 
 
-def _feature_dict(d: date, dish: models.Dish, series: dict[date, int],
-                  cat_series: dict[date, int], cat_dish_count: int,
-                  category_avg_price: float) -> dict:
-    cal = calendar_features(d)
+def _feature_dict(d, category, series, price, promo, category_price):
     wx = weather_for(d)
-    first = min(series) if series else None
-    is_new = 1 if (first is None or (d - first).days < config.COLD_START_DAYS) else 0
-    price_vs_cat = (dish.price / category_avg_price) if category_avg_price else 1.0
-    feature = {
-        **cal,
+    return {
+        **calendar_features(d),
         "temp_high": wx["temp_high"],
         "temp_low": wx["temp_low"],
         "precip_prob": wx["precip_prob"],
+        "weather_source": wx["source"],
         "weather_condition": wx["condition"],
-        "last7_mean": round(_window_mean(series, d, 7), 3),
-        "last14_mean": round(_window_mean(series, d, 14), 3),
-        "last28_mean": round(_window_mean(series, d, 28), 3),
+        **{f"last{n}_mean": round(_window_mean(series, d, n), 3) for n in (7, 14, 28)},
         "same_weekday_last_week": series.get(d - timedelta(days=7), 0),
-        "price": round(dish.price, 2),
-        "price_vs_category": round(price_vs_cat, 4),
-        "is_new": is_new,
-        "is_promo": 0,
-        "category": dish.category,
+        "price": round(price, 4),
+        "price_vs_category": round(price / category_price, 4) if category_price else 1,
+        "is_new": int(not series or (d - min(series)).days < config.COLD_START_DAYS),
+        "is_promo": int(promo),
+        "category": category,
     }
-    return feature
 
 
-def _vector(feature: dict) -> list[float]:
-    return [float(feature.get(name, 0) or 0) for name in FEATURE_NAMES]
+def _historical_rows(sales, categories, unit, start, end):
+    history = sales[unit]
+    series = _series(history)
+    category = categories[unit[2]]
+    peers = [h for k, h in sales.items() if k[:2] == unit[:2] and categories.get(k[2]) == category]
+    for d, sale in sorted(history.items()):
+        if start <= d <= end:
+            avg = mean(h[d].price for h in peers if d in h)
+            yield d, _feature_dict(d, category, series, sale.price, sale.promo, avg)
 
 
-def _upsert_snapshot(db: Session, stat_date: date, canteen_id: int, dish_id: int, feature: dict,
-                     source_version: str = "daily-v1") -> None:
-    row = db.query(models.FeatureDaily).filter_by(
-        stat_date=stat_date, canteen_id=canteen_id, dish_id=dish_id
-    ).first()
-    if row:
-        row.feature_json = feature
-        row.source_version = source_version
-    else:
-        db.add(models.FeatureDaily(
-            stat_date=stat_date, canteen_id=canteen_id, dish_id=dish_id,
-            feature_json=feature, source_version=source_version,
-        ))
+def _vector(feature):
+    return [float(feature[name]) if feature[name] is not None else float("nan") for name in FEATURE_NAMES]
 
 
-def _category_ctx(db: Session, canteen_id: int, sales: dict[tuple[date, int], int]):
-    dishes = db.query(models.Dish).filter(models.Dish.status == "ACTIVE").all()
-    by_cat: dict[str, list[models.Dish]] = {}
-    for d in dishes:
-        by_cat.setdefault(d.category, []).append(d)
-    cat_series: dict[str, dict[date, int]] = {}
-    for cat, members in by_cat.items():
-        ids = {m.id for m in members}
-        s: dict[date, int] = {}
-        for (day, did), qty in sales.items():
-            if did in ids:
-                s[day] = s.get(day, 0) + qty
-        cat_series[cat] = s
-    avg_price = {cat: mean([m.price for m in members]) for cat, members in by_cat.items()}
-    return by_cat, cat_series, avg_price
+def _upsert_snapshot(db, stat_date, canteen_id, unit, feature):
+    meal, stall, dish = unit
+    key = dict(stat_date=stat_date, canteen_id=canteen_id, dish_id=dish, meal_type=meal, stall_id=stall)
+    row = db.query(models.FeatureDaily).filter_by(**key).first()
+    if row is None:
+        row = models.FeatureDaily(**key)
+        db.add(row)
+    row.feature_json = feature
+    row.source_version = "daily-v2"
 
 
-# ---------------------------------------------------------------------------
-# 模型训练与版本管理
-# ---------------------------------------------------------------------------
 def _registry_path():
     config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
     return config.MODEL_DIR / "registry.json"
@@ -174,8 +219,8 @@ def load_registry() -> dict:
         return {"active": {}, "versions": []}
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"active": {}, "versions": []}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("无法读取模型注册表") from exc
 
 
 def save_registry(registry: dict) -> None:
@@ -192,8 +237,9 @@ def _wmape(actual: list[float], pred: list[float]) -> float:
     return sum(abs(a - p) for a, p in zip(actual, pred)) / total
 
 
-def _train_dish(series: dict[date, int], feature_rows: list[tuple[date, dict]],
-                version: str, dish_id: int) -> dict | None:
+def _train_dish(
+    series: dict[date, int], feature_rows: list[tuple[date, dict]], version: str, dish_id: str
+) -> dict | None:
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     if len(series) < config.COLD_START_DAYS:
@@ -212,8 +258,12 @@ def _train_dish(series: dict[date, int], feature_rows: list[tuple[date, dict]],
     X_train, X_val = X[:split], X[split:]
     y_train, y_val = y[:split], y[split:]
     model = HistGradientBoostingRegressor(
-        max_iter=250, learning_rate=0.06, max_depth=4, min_samples_leaf=4,
-        l2_regularization=0.1, random_state=42,
+        max_iter=250,
+        learning_rate=0.06,
+        max_depth=4,
+        min_samples_leaf=4,
+        l2_regularization=0.1,
+        random_state=42,
     )
     model.fit(X_train, y_train)
     val_pred = [max(0.0, float(v)) for v in model.predict(X_val)]
@@ -224,9 +274,28 @@ def _train_dish(series: dict[date, int], feature_rows: list[tuple[date, dict]],
     out_dir = config.MODEL_DIR / version
     out_dir.mkdir(parents=True, exist_ok=True)
     model_file = out_dir / f"dish_{dish_id}.joblib"
+    # Grouped permutation importance, measured on the time-ordered validation set.
+    rng = random.Random(42)
+    importance = {}
+    for label, indexes in (
+        ("历史销量", range(10, 14)),
+        ("日历周期", range(7)),
+        ("天气因子", range(7, 10)),
+        ("价格与供给", range(14, 18)),
+    ):
+        losses = []
+        for _ in range(3):
+            permuted = rng.sample(X_val, len(X_val))
+            changed = [
+                [alt[j] if j in indexes else val for j, val in enumerate(row)]
+                for row, alt in zip(X_val, permuted)
+            ]
+            losses.append(mean(abs(a - max(0, float(p))) for a, p in zip(y_val, model.predict(changed))))
+        importance[label] = max(0, mean(losses) - mae)
     joblib.dump(model, model_file)
     return {
-        "model_file": str(model_file.relative_to(config.MODEL_DIR)),
+        "importance": importance,
+        "model_file": model_file.relative_to(config.MODEL_DIR).as_posix(),
         "sigma": round(sigma, 3),
         "mae": round(mae, 3),
         "wmape": round(wmape, 4),
@@ -235,72 +304,44 @@ def _train_dish(series: dict[date, int], feature_rows: list[tuple[date, dict]],
     }
 
 
-def train_models(db: Session, canteen_id: int, required_dish_ids: set[int] | None = None) -> str:
-    sales = load_sales(db, canteen_id)
-    by_cat, cat_series, avg_price = _category_ctx(db, canteen_id, sales)
-    dishes = db.query(models.Dish).filter(models.Dish.status == "ACTIVE").all()
+def train_models(db: Session, canteen_id: int) -> str:
     end = date.today() - timedelta(days=1)
     start = end - timedelta(days=config.FORECAST_HISTORY_DAYS - 1)
-    version = "gbr-" + now().strftime("%Y%m%d%H%M%S%f")[:-3]
-    registry = load_registry()
+    sales = load_sales(db, canteen_id, end + timedelta(days=1))
+    categories = dict(db.query(models.Dish.id, models.Dish.category).filter_by(status="ACTIVE").all())
+    db.commit()
+    version = "gbr-" + now().strftime("%Y%m%d%H%M%S%f")
     entry = {
         "version": version,
         "canteen_id": canteen_id,
+        "schema": 2,
         "created_at": now().isoformat(timespec="seconds"),
         "dishes": {},
-        "avg_wmape": None,
     }
-
-    dish_metrics: list[float] = []
-    for dish in dishes:
-        series = _series(sales, dish.id)
-        if len(series) < config.COLD_START_DAYS:
+    for unit, history in sales.items():
+        if unit[2] not in categories or len(history) < config.COLD_START_DAYS:
             continue
-        if required_dish_ids and dish.id not in required_dish_ids and len(series) < config.COLD_START_DAYS:
+        rows = list(_historical_rows(sales, categories, unit, start, end))
+        key = unit_name(unit)
+        meta = _train_dish(_series(history), rows, version, key)
+        if not meta:
             continue
-        rows: list[tuple[date, dict]] = []
-        category_avg = avg_price.get(dish.category, 0)
-        cat = cat_series.get(dish.category, {})
-        cat_count = max(1, len(by_cat.get(dish.category, [])))
-        first = min(series)
-        cursor = max(start, first)
-        while cursor <= end:
-            feature = _feature_dict(cursor, dish, series, cat, cat_count, category_avg)
-            _upsert_snapshot(db, cursor, canteen_id, dish.id, feature)
-            rows.append((cursor, feature))
-            cursor += timedelta(days=1)
-        meta = _train_dish(series, rows, version, dish.id)
-        if meta:
-            entry["dishes"][str(dish.id)] = meta
-            dish_metrics.append(meta["wmape"])
-    db.commit()
-
+        entry["dishes"][key] = meta
+        lock_writes(db)
+        for day, feature in rows:
+            _upsert_snapshot(db, day, canteen_id, unit, feature)
+        db.commit()
     if not entry["dishes"]:
-        raise BizError(50002, "历史数据不足，无法训练模型", http_status=500)
-
-    entry["avg_wmape"] = round(mean(dish_metrics), 4) if dish_metrics else None
-    registry.setdefault("versions", []).append(entry)
-    registry.setdefault("active", {})[str(canteen_id)] = version
-    save_registry(registry)
+        raise BizError(42230, "历史数据不足，无法训练模型")
+    entry["avg_wmape"] = round(mean(m["wmape"] for m in entry["dishes"].values()), 4)
+    with singleton("registry", wait=True) as acquired:
+        if not acquired:
+            raise RuntimeError("模型注册表繁忙")
+        registry = load_registry()
+        registry["versions"].append(entry)
+        registry["active"][str(canteen_id)] = version
+        save_registry(registry)
     return version
-
-
-def ensure_models(db: Session, canteen_id: int, required_dish_ids: set[int] | None = None) -> str:
-    registry = load_registry()
-    active = registry.get("active", {}).get(str(canteen_id))
-    if active:
-        entry = next((v for v in registry.get("versions", []) if v["version"] == active), None)
-        if entry:
-            available = {int(k) for k in entry.get("dishes", {})}
-            required = set(required_dish_ids or set())
-            if required:
-                sales = load_sales(db, canteen_id)
-                mature = {d for d in required if len(_series(sales, d)) >= config.COLD_START_DAYS}
-            else:
-                mature = set()
-            if available and mature <= available:
-                return active
-    return train_models(db, canteen_id, required_dish_ids)
 
 
 def model_entry(version: str) -> dict | None:
@@ -313,10 +354,21 @@ def list_models() -> dict:
 
 
 def activate_model(version: str) -> dict:
+    with singleton("registry", wait=True) as acquired:
+        if not acquired:
+            raise BizError(40909, "模型注册表繁忙")
+        return _activate(version)
+
+
+def _activate(version):
     registry = load_registry()
     entry = next((v for v in registry.get("versions", []) if v["version"] == version), None)
     if not entry:
         raise BizError(40401, "模型版本不存在")
+    if entry.get("schema") != 2 or not all(
+        (config.MODEL_DIR / m["model_file"]).is_file() for m in entry["dishes"].values()
+    ):
+        raise BizError(42230, "旧版模型或文件缺失，请重新训练")
     registry.setdefault("active", {})[str(entry["canteen_id"])] = version
     save_registry(registry)
     return registry
@@ -335,143 +387,152 @@ def _rule_prediction(series: dict[date, int], target: date, category_mean: float
     return float(category_mean or config.FORECAST_DEFAULT_QTY)
 
 
-def _category_mean(series_by_dish: dict[int, dict[date, int]], dish_ids: list[int],
-                   target: date, days: int = 28) -> float:
-    totals, count = 0, 0
-    for did in dish_ids:
-        s = series_by_dish.get(did, {})
-        total = sum(s.get(target - timedelta(days=i), 0) for i in range(1, days + 1))
-        totals += total
-        count += 1
-    return totals / max(1, count) / days
-
-
-def predict_for_menu(db: Session, canteen_id: int, menu: models.Menu,
-                     force_fallback: bool = False) -> tuple[str, list[dict], bool]:
-    sales = load_sales(db, canteen_id)
-    by_cat, cat_series, avg_price = _category_ctx(db, canteen_id, sales)
-    dish_ids = sorted({i.dish_id for i in menu.items})
-    if not dish_ids:
+def predict_for_menu(db, canteen_id, menu, force_fallback=False):
+    if not menu.items:
         raise BizError(42220, "菜单没有可预测菜品")
-
     target = menu.serve_date
-    fallback = force_fallback
-    version = ""
-    entry = None
-    if not fallback:
-        try:
-            version = ensure_models(db, canteen_id, set(dish_ids))
-            entry = model_entry(version)
-        except Exception:
-            fallback = True
-    if fallback:
-        version = "rule-fallback-" + now().strftime("%Y%m%d%H%M%S%f")[:-3]
-        entry = None
+    sales = load_sales(db, canteen_id, min(target, date.today()))
+    try:
+        registry = load_registry() if not force_fallback else {}
+    except RuntimeError:
+        registry = {}
+        force_fallback = True
+    active = registry.get("active", {}).get(str(canteen_id))
+    entry = next(
+        (e for e in registry.get("versions", []) if e["version"] == active and e.get("schema") == 2), None
+    )
+    if not entry and not force_fallback:
+        from .jobs import enqueue
 
-    results: list[dict] = []
-    used_fallback_dish = False
-    for dish_id in dish_ids:
-        dish = db.get(models.Dish, dish_id)
-        if not dish:
-            continue
-        series = _series(sales, dish_id)
-        cat = by_cat.get(dish.category, [])
-        cat_ids = [d.id for d in cat]
-        cat_mean = _category_mean({did: _series(sales, did) for did in cat_ids}, cat_ids, target)
-        cat_count = max(1, len(cat))
-        feature = _feature_dict(target, dish, series, cat_series.get(dish.category, {}),
-                                cat_count, avg_price.get(dish.category, 0))
-        _upsert_snapshot(db, target, canteen_id, dish_id, feature)
-
-        pred, sigma = None, None
-        if entry and str(dish_id) in entry.get("dishes", {}):
-            meta = entry["dishes"][str(dish_id)]
+        enqueue(db, canteen_id, "TRAIN")
+    results, snapshots = [], []
+    fallback = not entry
+    for item in menu.items:
+        unit = (menu.meal_type, item.stall_id, item.dish_id)
+        series = _series(sales.get(unit, {}))
+        peers = [
+            i for i in menu.items if i.stall_id == item.stall_id and i.dish.category == item.dish.category
+        ]
+        category_price = mean(float(i.promo_price or i.dish.price) for i in peers)
+        histories = [sales.get((menu.meal_type, i.stall_id, i.dish_id)) for i in peers]
+        averages = [mean(r.qty for r in list(h.values())[-28:]) for h in histories if h]
+        cat_mean = mean(averages) if averages else config.FORECAST_DEFAULT_QTY
+        price = float(item.promo_price or item.dish.price)
+        feature = _feature_dict(
+            target, item.dish.category, series, price, bool(item.promo_price), category_price
+        )
+        snapshots.append((unit, feature))
+        meta = entry and entry["dishes"].get(unit_name(unit))
+        pred = None
+        if meta:
             try:
-                model_path = config.MODEL_DIR / meta["model_file"]
-                model = joblib.load(model_path)
+                model = joblib.load(config.MODEL_DIR / meta["model_file"])
                 pred = float(model.predict([_vector(feature)])[0])
-                sigma = float(meta.get("sigma", 2.0))
+                sigma = meta["sigma"]
             except Exception:
                 pred = None
         if pred is None:
-            if fallback:
-                # 模型不可用：统一使用「近四周同星期均值」规则（AC-09）
+            if force_fallback or len(series) >= config.COLD_START_DAYS:
                 pred = _rule_prediction(series, target, cat_mean)
-                used_fallback_dish = True
-            elif len(series) >= config.COLD_START_DAYS:
-                # 历史充足但模型文件缺失，按兜底规则处理该菜品
-                pred = _rule_prediction(series, target, cat_mean)
-                used_fallback_dish = True
+                fallback = True
             else:
-                # 冷启动：同品类均值 + 价格弹性修正
-                peers_avg = avg_price.get(dish.category, 0)
-                elasticity = config.FORECAST_PRICE_ELASTICITY
-                factor = (dish.price / peers_avg) ** elasticity if peers_avg else 1.0
-                pred = cat_mean * factor if cat_mean else config.FORECAST_DEFAULT_QTY
+                pred = cat_mean * (price / category_price) ** config.FORECAST_PRICE_ELASTICITY
             sigma = max(1.0, pstdev(list(series.values())[-28:]) if len(series) >= 2 else 3.0)
-
         pred = max(0.0, pred)
-        completeness = min(1.0, len(series) / config.COLD_START_DAYS)
-        sigma_adj = (sigma or 2.0) * (1.0 + (1.0 - completeness))
-        lower = max(0, int(round(pred - config.FORECAST_CI_Z * sigma_adj)))
-        upper = max(lower, int(round(pred + config.FORECAST_CI_Z * sigma_adj)))
-        results.append({
-            "dish_id": dish_id,
-            "pred_qty": int(round(pred)),
-            "lower_bound": lower,
-            "upper_bound": upper,
-            "cold_start": len(series) < config.COLD_START_DAYS,
-        })
-    db.commit()
-    return version, results, fallback or used_fallback_dish
+        spread = config.FORECAST_CI_Z * sigma * (2 - min(1, len(series) / config.COLD_START_DAYS))
+        results.append(
+            {
+                "dish_id": item.dish_id,
+                "stall_id": item.stall_id,
+                "pred_qty": round(pred),
+                "lower_bound": max(0, round(pred - spread)),
+                "upper_bound": round(pred + spread),
+            }
+        )
+    lock_writes(db)
+    for unit, feature in snapshots:
+        _upsert_snapshot(db, target, canteen_id, unit, feature)
+    version = active if entry else "rule-fallback-" + now().strftime("%Y%m%d%H%M%S")
+    if entry and fallback:
+        version = "rule-fallback-mixed-" + active
+    return version, results, fallback
 
 
-# ---------------------------------------------------------------------------
-# 预测任务
-# ---------------------------------------------------------------------------
-def run_forecast(db: Session, user: models.AppUser, canteen_id: int, serve_date: date,
-                 meal_type: str, force_fallback: bool, request) -> models.ForecastTask:
+def run_forecast(
+    db: Session,
+    user: models.AppUser,
+    canteen_id: int,
+    serve_date: date,
+    meal_type: str,
+    force_fallback: bool,
+    request,
+) -> models.ForecastTask:
     menu = menu_service.get_or_create_menu(db, canteen_id, serve_date, meal_type)
     if not menu:
         raise BizError(40401, "该日期餐次尚未编排菜单")
     task = models.ForecastTask(
-        canteen_id=canteen_id, serve_date=serve_date, meal_type=meal_type,
-        status="RUNNING", started_at=now(),
+        canteen_id=canteen_id,
+        serve_date=serve_date,
+        meal_type=meal_type,
+        status="RUNNING",
+        started_at=now(),
     )
     db.add(task)
     db.commit()
     try:
         version, results, is_fallback = predict_for_menu(db, canteen_id, menu, force_fallback)
-    except BizError:
+    except Exception:
         db.rollback()
         task = db.get(models.ForecastTask, task.id)
         task.status = "FAILED"
         task.finished_at = now()
         db.commit()
         raise
-    except Exception as exc:  # 模型服务异常 -> 规则兜底（AC-09）
-        version, results, is_fallback = predict_for_menu(db, canteen_id, menu, True)
 
     for r in results:
-        db.add(models.ForecastResult(
-            task_id=task.id, dish_id=r["dish_id"], pred_qty=r["pred_qty"],
-            lower_bound=r["lower_bound"], upper_bound=r["upper_bound"],
-        ))
+        db.add(
+            models.ForecastResult(
+                task_id=task.id,
+                stall_id=r["stall_id"],
+                dish_id=r["dish_id"],
+                pred_qty=r["pred_qty"],
+                lower_bound=r["lower_bound"],
+                upper_bound=r["upper_bound"],
+            )
+        )
     task.model_version = version
     task.status = "SUCCESS"
     task.finished_at = now()
     if menu.status == "CUTOFF":
         menu.status = "FORECASTING"
-    audit(db, user, "FORECAST_RUN", "forecast_task", task.id, {
-        "version": version, "fallback": is_fallback, "results": len(results),
-    }, request)
+    audit(
+        db,
+        user,
+        "FORECAST_RUN",
+        "forecast_task",
+        task.id,
+        {
+            "version": version,
+            "fallback": is_fallback,
+            "results": len(results),
+        },
+        request,
+    )
     db.commit()
     db.refresh(task)
     return task
 
 
-def adjust_forecast(db: Session, user: models.AppUser, task_id: int, dish_id: int,
-                    adjusted_qty: int, reason: str, request) -> models.ForecastResult:
+def adjust_forecast(
+    db: Session,
+    user: models.AppUser,
+    task_id: int,
+    dish_id: int,
+    adjusted_qty: int,
+    reason: str,
+    request,
+    stall_id=None,
+) -> models.ForecastResult:
     if reason not in config.ADJUST_REASONS:
         raise BizError(40001, "调整原因不在固定选项中")
     if adjusted_qty < 0:
@@ -479,18 +540,37 @@ def adjust_forecast(db: Session, user: models.AppUser, task_id: int, dish_id: in
     task = db.get(models.ForecastTask, task_id)
     if not task:
         raise BizError(40401, "预测任务不存在")
+    from ..deps import ensure_canteen_scope
+
+    ensure_canteen_scope(user, task.canteen_id)
     if task.status != "SUCCESS":
         raise BizError(42221, "预测任务未成功，无法调整")
-    result = db.query(models.ForecastResult).filter_by(task_id=task_id, dish_id=dish_id).first()
+    matches = db.query(models.ForecastResult).filter_by(task_id=task_id, dish_id=dish_id)
+    if stall_id is not None:
+        matches = matches.filter_by(stall_id=stall_id)
+    if matches.count() > 1:
+        raise BizError(40001, "请指定档口")
+    result = matches.first()
     if not result:
         raise BizError(40401, "预测结果不存在")
     before = result.adjusted_qty if result.adjusted_qty is not None else result.pred_qty
     result.adjusted_qty = adjusted_qty
     result.adjust_reason = reason
-    audit(db, user, "FORECAST_ADJUST", "forecast_result", result.id, {
-        "dish_id": dish_id, "before": before, "after": adjusted_qty,
-        "original_pred": result.pred_qty, "reason": reason,
-    }, request)
+    audit(
+        db,
+        user,
+        "FORECAST_ADJUST",
+        "forecast_result",
+        result.id,
+        {
+            "dish_id": dish_id,
+            "before": before,
+            "after": adjusted_qty,
+            "original_pred": result.pred_qty,
+            "reason": reason,
+        },
+        request,
+    )
     db.commit()
     db.refresh(result)
     return result
@@ -499,23 +579,40 @@ def adjust_forecast(db: Session, user: models.AppUser, task_id: int, dish_id: in
 # ---------------------------------------------------------------------------
 # 准确率评估与回测（FR-06-04 / AC-18）
 # ---------------------------------------------------------------------------
-def accuracy_report(db: Session, canteen_id: int, start_date: date, end_date: date) -> dict:
+def accuracy_report(
+    db: Session, canteen_id: int, start_date: date, end_date: date, meal_type=None, stall_id=None
+) -> dict:
     sales = load_sales(db, canteen_id)
-    tasks = db.query(models.ForecastTask).filter(
-        models.ForecastTask.canteen_id == canteen_id,
-        models.ForecastTask.serve_date >= start_date,
-        models.ForecastTask.serve_date <= end_date,
-        models.ForecastTask.status == "SUCCESS",
-    ).all()
+    tasks = (
+        db.query(models.ForecastTask)
+        .filter(
+            models.ForecastTask.canteen_id == canteen_id,
+            models.ForecastTask.serve_date >= start_date,
+            models.ForecastTask.serve_date <= end_date,
+            models.ForecastTask.status == "SUCCESS",
+        )
+        .order_by(models.ForecastTask.id)
+        .all()
+    )
+    tasks = list({(t.serve_date, t.meal_type): t for t in tasks}.values())
     daily: dict[date, dict] = {}
     adjusted_pairs: list[tuple[float, float]] = []
     for task in tasks:
+        if meal_type and meal_type != task.meal_type:
+            continue
         for r in task.results:
-            actual = sales.get((task.serve_date, r.dish_id), 0)
+            if stall_id and r.stall_id != stall_id:
+                continue
+            sale = sales.get((task.meal_type, r.stall_id, r.dish_id), {}).get(task.serve_date)
+            actual = sale.qty if sale else 0
             pred = r.adjusted_qty if r.adjusted_qty is not None else r.pred_qty
-            row = daily.setdefault(task.serve_date, {"actual": 0.0, "pred": 0.0, "abs": 0.0, "count": 0})
+            row = daily.setdefault(
+                task.serve_date, {"actual": 0.0, "pred": 0.0, "abs": 0.0, "count": 0, "lower": 0, "upper": 0}
+            )
             row["actual"] += actual
             row["pred"] += pred
+            row["lower"] += r.lower_bound
+            row["upper"] += r.upper_bound
             row["abs"] += abs(actual - pred)
             row["count"] += 1
             if r.adjusted_qty is not None:
@@ -523,13 +620,17 @@ def accuracy_report(db: Session, canteen_id: int, start_date: date, end_date: da
     days = []
     for d in sorted(daily):
         row = daily[d]
-        days.append({
-            "date": d.isoformat(),
-            "actual": row["actual"],
-            "pred": row["pred"],
-            "wmape": round(row["abs"] / row["actual"], 4) if row["actual"] else 0,
-            "units": row["count"],
-        })
+        days.append(
+            {
+                "date": d.isoformat(),
+                "lower": row["lower"],
+                "upper": row["upper"],
+                "actual": row["actual"],
+                "pred": row["pred"],
+                "wmape": round(row["abs"] / row["actual"], 4) if row["actual"] else 0,
+                "units": row["count"],
+            }
+        )
     total_actual = sum(r["actual"] for r in daily.values())
     total_abs = sum(r["abs"] for r in daily.values())
     weeks: dict[str, dict] = {}
@@ -538,8 +639,10 @@ def accuracy_report(db: Session, canteen_id: int, start_date: date, end_date: da
         w = weeks.setdefault(key, {"actual": 0.0, "abs": 0.0})
         w["actual"] += r["actual"]
         w["abs"] += r["abs"]
-    weekly = [{"week": k, "wmape": round(v["abs"] / v["actual"], 4) if v["actual"] else 0}
-              for k, v in sorted(weeks.items())]
+    weekly = [
+        {"week": k, "wmape": round(v["abs"] / v["actual"], 4) if v["actual"] else 0}
+        for k, v in sorted(weeks.items())
+    ]
     adj_wmape = None
     if adjusted_pairs:
         denom = sum(a for a, _ in adjusted_pairs)
@@ -566,70 +669,49 @@ def backtest(db: Session, canteen_id: int, days: int = 30) -> dict:
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     sales = load_sales(db, canteen_id)
-    by_cat, cat_series, avg_price = _category_ctx(db, canteen_id, sales)
     end = date.today() - timedelta(days=1)
     start = end - timedelta(days=days - 1)
-    train_end = start - timedelta(days=1)
-    train_start = train_end - timedelta(days=config.FORECAST_HISTORY_DAYS - 1)
-    dishes = [d for d in db.query(models.Dish).filter(models.Dish.status == "ACTIVE").all()]
-    models_by_dish: dict[int, tuple] = {}
-    for dish in dishes:
-        series = _series(sales, dish.id)
-        if len([d for d in series if d <= train_end]) < config.COLD_START_DAYS:
-            continue
-        rows, ys = [], []
-        cursor = max(train_start, min(series))
-        while cursor <= train_end:
-            f = _feature_dict(cursor, dish, series, cat_series.get(dish.category, {}),
-                              max(1, len(by_cat.get(dish.category, []))),
-                              avg_price.get(dish.category, 0))
-            rows.append(_vector(f))
-            ys.append(float(series.get(cursor, 0)))
-            cursor += timedelta(days=1)
-        if len(rows) < config.FORECAST_MIN_TRAIN_DAYS or sum(ys) <= 0:
+    train_start = start - timedelta(days=config.FORECAST_HISTORY_DAYS)
+    categories = dict(db.query(models.Dish.id, models.Dish.category).all())
+    daily = {start + timedelta(days=n): {"actual": 0, "pred": 0, "abs": 0, "units": 0} for n in range(days)}
+    count = 0
+    for unit, history in sales.items():
+        rows = list(_historical_rows(sales, categories, unit, train_start, end))
+        train = [(day, f) for day, f in rows if day < start]
+        test = [(day, f) for day, f in rows if day >= start]
+        if len(train) < config.FORECAST_MIN_TRAIN_DAYS or not test:
             continue
         model = HistGradientBoostingRegressor(
-            max_iter=200, learning_rate=0.06, max_depth=4, min_samples_leaf=4,
-            l2_regularization=0.1, random_state=42,
+            max_iter=200,
+            learning_rate=0.06,
+            max_depth=4,
+            min_samples_leaf=4,
+            l2_regularization=0.1,
+            random_state=42,
         )
-        model.fit(rows, ys)
-        models_by_dish[dish.id] = (model, series)
-
-    daily_rows: list[dict] = []
-    for offset in range(days):
-        d = start + timedelta(days=offset)
-        actual_total, abs_total, pred_total, units = 0.0, 0.0, 0.0, 0
-        for dish_id, (model, series) in models_by_dish.items():
-            actual = float(sales.get((d, dish_id), 0))
-            if actual <= 0:
-                continue
-            dish = db.get(models.Dish, dish_id)
-            f = _feature_dict(d, dish, series, cat_series.get(dish.category, {}),
-                              max(1, len(by_cat.get(dish.category, []))),
-                              avg_price.get(dish.category, 0))
-            pred = max(0.0, float(model.predict([_vector(f)])[0]))
-            actual_total += actual
-            pred_total += pred
-            abs_total += abs(actual - pred)
-            units += 1
-        daily_rows.append({
-            "date": d.isoformat(),
-            "actual": actual_total,
-            "pred": round(pred_total, 2),
-            "wmape": round(abs_total / actual_total, 4) if actual_total else None,
-            "units": units,
-        })
-    total_actual = sum(r["actual"] for r in daily_rows)
-    total_abs = sum(abs(r["actual"] - r["pred"]) for r in daily_rows)
-    wmape = round(total_abs / total_actual, 4) if total_actual else None
+        model.fit([_vector(f) for _, f in train], [history[d].qty for d, _ in train])
+        count += 1
+        for (day, _), value in zip(test, model.predict([_vector(f) for _, f in test])):
+            pred = max(0, float(value))
+            row = daily[day]
+            actual = history[day].qty
+            row["actual"] += actual
+            row["pred"] += pred
+            row["abs"] += abs(actual - pred)
+            row["units"] += 1
+    total = sum(r["actual"] for r in daily.values())
+    wmape = round(sum(r["abs"] for r in daily.values()) / total, 4) if total else None
     return {
         "canteen_id": canteen_id,
         "days": days,
+        "dish_models": count,
         "start_date": start.isoformat(),
         "end_date": end.isoformat(),
         "wmape": wmape,
-        "meets_target": (wmape <= 0.20) if wmape is not None else None,
-        "dish_models": len(models_by_dish),
-        "daily": daily_rows,
-        "note": "回测仅使用窗口开始前的历史训练，验证集晚于训练集；无历史菜品不参与。",
+        "meets_target": wmape <= 0.2 if total else None,
+        "daily": [
+            dict(date=d.isoformat(), **r, wmape=round(r["abs"] / r["actual"], 4) if r["actual"] else None)
+            for d, r in daily.items()
+        ],
+        "note": "按餐次、档口、菜品回测，仅统计有历史成交的日期。",
     }

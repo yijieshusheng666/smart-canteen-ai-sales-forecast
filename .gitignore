@@ -25,6 +25,10 @@ data/*.db-wal
 data/*.db-shm
 data/*.log
 *.log
+data/models/
+data/demo/
+.ruff_cache/
+data/*.lock
 data/artifacts/
 data/exports/
 

@@ -1,7 +1,15 @@
 const { api } = require('../../utils/api.js');
 const store = require('../../utils/store.js');
 const {
-  money, mealLabel, mealRank, byMeal, countdown, catIcon, catClass, statusClass, todayISO,
+  money,
+  mealLabel,
+  mealRank,
+  byMeal,
+  countdown,
+  catIcon,
+  catClass,
+  statusClass,
+  todayISO,
 } = require('../../utils/util.js');
 
 function buildItem(menu, item) {
@@ -9,7 +17,7 @@ function buildItem(menu, item) {
   const soldout = item.status !== 'SELLING' || remaining <= 0;
   const nutrition = item.nutrition || null;
   return {
-    dishId: item.dish_id,
+    dishId: item.id,
     name: item.name,
     priceText: money(item.price),
     image: item.image_url || '',
@@ -23,8 +31,8 @@ function buildItem(menu, item) {
     allergens: (nutrition && nutrition.allergens) || [],
     soldout,
     low: !soldout && remaining <= 5,
-    qty: store.cartQty(item.dish_id, menu.id),
-    max: Math.min(3, remaining),
+    qty: store.cartQty(item.id, menu.id),
+    max: Math.min(menu.max_qty || 3, remaining),
   };
 }
 
@@ -43,7 +51,7 @@ function buildBlock(block) {
     enabled: s.enabled,
     full: s.remaining <= 0,
     low: s.enabled && s.remaining <= 10 && s.remaining > 0,
-    text: s.enabled ? `余 ${s.remaining} 位` : (s.remaining <= 0 ? '已满' : '不可选'),
+    text: s.enabled ? `余 ${s.remaining} 位` : s.remaining <= 0 ? '已满' : '不可选',
   }));
   const dishCount = stalls.reduce((sum, s) => sum + s.count, 0);
   const firstItem = (block.stalls || [])[0] && block.stalls[0].items[0];
@@ -125,7 +133,10 @@ Page({
       error: '',
       empty: false,
       canteenNames: canteens.map((c) => c.name),
-      canteenIdx: Math.max(0, canteens.findIndex((c) => c.id === canteenId)),
+      canteenIdx: Math.max(
+        0,
+        canteens.findIndex((c) => c.id === canteenId),
+      ),
       canteenName: store.canteenName(),
     });
     try {
@@ -150,7 +161,7 @@ Page({
       let meal = this.data.meal;
       if (!meal || !this.blocks.some((b) => b.menu.meal_type === meal)) {
         const open = this.blocks.find((b) => b.menu.status === 'ORDERING');
-        meal = ((open || this.blocks[0]) || { menu: {} }).menu.meal_type || '';
+        meal = (open || this.blocks[0] || { menu: {} }).menu.meal_type || '';
       }
       this.setData({
         meal,
@@ -170,9 +181,11 @@ Page({
       const data = await api.get('/api/menus', { canteen_id: canteenId });
       const list = (data.menus || []).filter((m) => m.status === 'ORDERING');
       if (!list.length) return null;
-      list.sort((a, b) => (a.serve_date === b.serve_date
-        ? mealRank(a.meal_type) - mealRank(b.meal_type)
-        : a.serve_date.localeCompare(b.serve_date)));
+      list.sort((a, b) =>
+        a.serve_date === b.serve_date
+          ? mealRank(a.meal_type) - mealRank(b.meal_type)
+          : a.serve_date.localeCompare(b.serve_date),
+      );
       return list[0];
     } catch (err) {
       return null;
@@ -185,7 +198,9 @@ Page({
     if (block) {
       const today = block.menu.serve_date === todayISO();
       wx.setNavigationBarTitle({
-        title: today ? '今日点餐' : `预订 · ${String(block.menu.serve_date).slice(5)} ${mealLabel(block.menu.meal_type)}`,
+        title: today
+          ? '今日点餐'
+          : `预订 · ${String(block.menu.serve_date).slice(5)} ${mealLabel(block.menu.meal_type)}`,
       });
     }
     this.setData({
@@ -227,23 +242,22 @@ Page({
     if (this.observer) this.observer.disconnect();
     if (!this.data.block || !this.data.block.stalls.length) return;
     this.observer = wx.createIntersectionObserver(this);
-    this.observer
-      .relativeTo('.main')
-      .observe('.stall-head', (res) => {
-        if (res.intersectionRatio > 0 && res.dataset.stall) {
-          const id = Number(res.dataset.stall);
-          if (id !== this.data.activeRail) this.setData({ activeRail: id });
-        }
-      });
+    this.observer.relativeTo('.main').observe('.stall-head', (res) => {
+      if (res.intersectionRatio > 0 && res.dataset.stall) {
+        const id = Number(res.dataset.stall);
+        if (id !== this.data.activeRail) this.setData({ activeRail: id });
+      }
+    });
   },
 
   async loadActiveOrder() {
     try {
       const data = await api.get('/api/orders', { page: 1, size: 20 });
       const list = data.list || [];
-      const hit = list.find((o) => ['PAID', 'PREPARING', 'READY'].includes(o.status))
-        || list.find((o) => o.status === 'UNPAID')
-        || null;
+      const hit =
+        list.find((o) => ['PAID', 'PREPARING', 'READY'].includes(o.status)) ||
+        list.find((o) => o.status === 'UNPAID') ||
+        null;
       if (!hit) {
         this.setData({ activeOrder: null });
         return;
@@ -271,7 +285,8 @@ Page({
   syncCart() {
     const block = this.data.block;
     const menuId = block ? block.menuId : null;
-    const items = store.cart()
+    const items = store
+      .cart()
       .filter((i) => i.menuId === menuId)
       .map((i) => ({ ...i, priceText: money(i.price) }));
     this.setData({
@@ -284,7 +299,7 @@ Page({
   changeDish(dishId, delta) {
     const block = this.blocks.find((b) => b.menu.id === this.data.block.menuId);
     if (!block) return;
-    const item = block.stalls.flatMap((s) => s.items).find((i) => i.dish_id === dishId);
+    const item = block.stalls.flatMap((s) => s.items).find((i) => i.id === dishId);
     if (!item) return;
     const res = store.changeCart(block.menu, item, delta);
     if (!res.ok) {
@@ -298,8 +313,12 @@ Page({
     this.syncCart();
   },
 
-  onPlus(e) { this.changeDish(Number(e.currentTarget.dataset.id), 1); },
-  onMinus(e) { this.changeDish(Number(e.currentTarget.dataset.id), -1); },
+  onPlus(e) {
+    this.changeDish(Number(e.currentTarget.dataset.id), 1);
+  },
+  onMinus(e) {
+    this.changeDish(Number(e.currentTarget.dataset.id), -1);
+  },
 
   openSheet() {
     if (!this.data.cartCount) {
@@ -308,9 +327,13 @@ Page({
     }
     this.setData({ sheetShow: true });
   },
-  closeSheet() { this.setData({ sheetShow: false }); },
+  closeSheet() {
+    this.setData({ sheetShow: false });
+  },
 
-  onNote(e) { this.setData({ note: e.detail.value }); },
+  onNote(e) {
+    this.setData({ note: e.detail.value });
+  },
 
   clearCart() {
     store.clearCart();
@@ -384,7 +407,7 @@ Page({
   onDish(e) {
     const dishId = Number(e.currentTarget.dataset.id);
     const block = this.blocks.find((b) => b.menu.id === this.data.block.menuId);
-    const item = block && block.stalls.flatMap((s) => s.items).find((i) => i.dish_id === dishId);
+    const item = block && block.stalls.flatMap((s) => s.items).find((i) => i.id === dishId);
     if (!item) return;
     getApp().globalData.dishDetail = { item, menu: block.menu, qty: store.cartQty(dishId, block.menu.id) };
     wx.navigateTo({ url: `/pages/dish/detail?id=${dishId}` });
@@ -415,18 +438,22 @@ Page({
     const total = store.cartTotal(view.menuId);
     const res = await wx.showModal({
       title: '确认订单',
-      content: `取餐时间：${view.serveDate} ${this.data.slot}\n菜品：${items.map((i) => `${i.name}×${i.qty}`).join('、')}\n合计：¥${money(total)}\n\n下单后请在 15 分钟内完成支付。`,
+      content: `取餐时间：${view.serveDate} ${this.data.slot}\n菜品：${items.map((i) => `${i.name}×${i.qty}`).join('、')}\n合计：¥${money(total)}\n\n下单后请在倒计时结束前完成支付。`,
       confirmText: '提交订单',
     });
     if (!res.confirm) return;
     wx.showLoading({ title: '提交中…', mask: true });
     try {
-      const data = await api.post('/api/orders', {
-        menu_id: view.menuId,
-        pickup_slot: this.data.slot,
-        note: this.data.note,
-        items: items.map((i) => ({ dish_id: i.dishId, qty: i.qty })),
-      }, { idempotent: true });
+      const data = await api.post(
+        '/api/orders',
+        {
+          menu_id: view.menuId,
+          pickup_slot: this.data.slot,
+          note: this.data.note,
+          items: items.map((i) => ({ dish_id: i.productId, stall_id: i.stallId, qty: i.qty })),
+        },
+        { idempotent: true },
+      );
       store.clearCart();
       this.setData({ sheetShow: false, note: '' });
       this.needReload = true;

@@ -81,10 +81,12 @@ def menu_item_dict(item: models.MenuItem) -> dict:
         "dish_id": item.dish_id,
         "name": dish.name if dish else "",
         "category": dish.category if dish else "",
-        "price": round_money(dish.price if dish else 0),
+        "price": round_money(item.promo_price or (dish.price if dish else 0)),
+        "promo_price": item.promo_price,
         "image_url": (dish.image_url if dish else "") or "",
         "taste_tags": (dish.taste_tags if dish else []) or [],
         "nutrition": nutrition_dict(dish.nutrition if dish else None),
+        "prepared_qty": item.prepared_qty or 0,
         "planned_qty": item.planned_qty,
         "sold_qty": item.sold_qty,
         "reserved_qty": item.reserved_qty,
@@ -105,7 +107,8 @@ def order_windows(db: Session, order: models.OrderMain) -> list[str]:
         db.query(models.Stall)
         .join(models.MenuItem, models.MenuItem.stall_id == models.Stall.id)
         .join(models.OrderItem, models.OrderItem.dish_id == models.MenuItem.dish_id)
-        .filter(models.MenuItem.menu_id == order.menu_id, models.OrderItem.order_id == order.id)
+        .filter(models.MenuItem.menu_id == order.menu_id, models.OrderItem.order_id == order.id,
+                models.MenuItem.stall_id == models.OrderItem.stall_id)
         .distinct()
         .all()
     )
@@ -135,7 +138,7 @@ def order_dict(db: Session, order: models.OrderMain, include_qr: bool = False) -
     pickup = pickup_for_order(db, order.id)
     windows = order_windows(db, order)
     items = [{
-        "dish_id": i.dish_id,
+        "dish_id": i.dish_id, "stall_id": i.stall_id,
         "dish_name": i.dish.name if i.dish else "",
         "qty": i.qty,
         "unit_price": round_money(i.unit_price),
@@ -160,7 +163,7 @@ def order_dict(db: Session, order: models.OrderMain, include_qr: bool = False) -
         "status_label": config.ORDER_STATUS_LABELS.get(order.status, order.status),
         "created_at": order.created_at.isoformat(timespec="seconds"),
         "paid_at": order.paid_at.isoformat(timespec="seconds") if order.paid_at else None,
-        "expires_at": (order.created_at + timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES)).isoformat(timespec="seconds")
+        "expires_at": (order.expires_at or order.created_at + timedelta(minutes=config.UNPAID_TIMEOUT_MINUTES)).isoformat(timespec="seconds")
         if order.status == "UNPAID" else None,
         "items": items,
         "pickup_code": pickup.pickup_code if pickup else None,
@@ -184,7 +187,7 @@ def pickup_qr_data_url(code: str) -> str:
 def forecast_result_dict(result: models.ForecastResult) -> dict:
     return {
         "id": result.id,
-        "dish_id": result.dish_id,
+        "dish_id": result.dish_id, "stall_id": result.stall_id,
         "dish_name": result.dish.name if result.dish else "",
         "pred_qty": result.pred_qty,
         "lower_bound": result.lower_bound,
@@ -195,11 +198,11 @@ def forecast_result_dict(result: models.ForecastResult) -> dict:
     }
 
 
-def forecast_task_dict(db: Session, task: models.ForecastTask, with_results: bool = True) -> dict:
+def forecast_task_dict(db: Session, task: models.ForecastTask, with_results: bool = True, stall_id=None) -> dict:
     menu = db.query(models.Menu).filter_by(
         canteen_id=task.canteen_id, serve_date=task.serve_date, meal_type=task.meal_type
     ).first()
-    results = sorted(task.results, key=lambda r: r.dish_id)
+    results = sorted((r for r in task.results if not stall_id or stall_id == r.stall_id), key=lambda r: r.dish_id)
     data = {
         "id": task.id,
         "canteen_id": task.canteen_id,
@@ -218,9 +221,9 @@ def forecast_task_dict(db: Session, task: models.ForecastTask, with_results: boo
     if with_results:
         data["results"] = [forecast_result_dict(r) for r in results]
         if menu:
-            expected = {i.dish_id for i in menu.items}
-            actual = {r.dish_id for r in results}
-            data["missing_dish_ids"] = sorted(expected - actual)
+            expected = {(i.stall_id, i.dish_id) for i in menu.items if not stall_id or i.stall_id == stall_id}
+            actual = {(r.stall_id, r.dish_id) for r in results}
+            data["missing_dish_ids"] = sorted({dish for _, dish in expected - actual})
     return data
 
 

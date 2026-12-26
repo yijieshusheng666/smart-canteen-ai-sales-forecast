@@ -1,3 +1,4 @@
+import { desk, panel, photo, line, bar, selectRows, total, table, action } from '../layout.js';
 import { api } from '../api.js';
 import { esc, toast, openModal, setBusy, emptyState, catGlyph, catClass, icon, debounce } from '../ui.js';
 
@@ -5,76 +6,90 @@ const st = { root: null, ctx: null, dishes: [], materials: [], selectedId: null,
 
 export async function renderNutrition(root, ctx) {
   st.root = root;
-  st.ctx = ctx;
-  root.innerHTML = `
-    <div class="page-head">
-      <div><h1>营养标签</h1><div class="desc">为每道菜维护配方（原料与用量），系统依据食物成分表自动计算热量、蛋白质、脂肪、碳水与钠，并从原料属性推导常见八类过敏原。</div></div>
-      <div class="page-actions"><span class="badge badge-green" id="nt-coverage">—</span></div>
-    </div>
-    <div class="recipe-layout">
-      <div class="card">
-        <div class="card-head"><h3>菜品</h3>
-          <input class="input input-sm w-160" id="nt-search" placeholder="搜索菜名" /></div>
-        <div class="card-body dish-list" id="nt-dishes"><div class="skeleton" style="height:160px"></div></div>
-      </div>
-      <div class="card" id="nt-editor">${emptyState('选择一道菜', '在左侧选择菜品后维护配方。', '营')}</div>
-    </div>`;
-  document.getElementById('nt-search').addEventListener('input', debounce((e) => {
-    st.keyword = e.target.value.trim().toLowerCase();
-    renderDishList();
-  }, 200));
-  try {
-    const [dishes, materials] = await Promise.all([
-      api.get('/api/dishes', { include_inactive: true }),
-      api.get('/api/materials'),
-    ]);
-    st.dishes = dishes.dishes || [];
-    st.materials = materials.materials || [];
-    if (!st.selectedId && st.dishes.length) st.selectedId = st.dishes[0].id;
-    renderDishList();
-    if (st.selectedId) renderEditor();
-  } catch (err) {
-    document.getElementById('nt-dishes').innerHTML = emptyState('加载失败', err.message, '!');
-    toast(err.message, 'error');
-  }
-}
-
-function activeDishes() {
-  return st.dishes.filter((d) => d.status === 'ACTIVE');
+  const [d, m] = await Promise.all([api.get('/api/dishes'), api.get('/api/materials')]);
+  st.dishes = d.dishes;
+  st.materials = m.materials;
+  renderDishList();
 }
 
 function renderDishList() {
-  const list = document.getElementById('nt-dishes');
-  const active = activeDishes();
-  const covered = active.filter((d) => d.nutrition?.recipe?.length).length;
-  document.getElementById('nt-coverage').textContent = `营养标签覆盖 ${covered}/${active.length}`;
-  const visible = st.keyword
-    ? st.dishes.filter((d) => d.name.toLowerCase().includes(st.keyword) || (d.category || '').toLowerCase().includes(st.keyword))
-    : st.dishes;
-  if (!visible.length) {
-    list.innerHTML = emptyState('没有匹配的菜品', '换个关键词试试。', '查');
-    return;
-  }
-  list.innerHTML = visible.map((d) => `
-    <button class="dish-list-item ${d.id === st.selectedId ? 'active' : ''}" data-dish="${d.id}">
-      <span class="glyph">${catGlyph(d.category)}</span>
-      <span class="n">${esc(d.name)}<div class="c">${esc(d.category)} · ${esc(d.status === 'ACTIVE' ? '在售' : '停用')}</div></span>
-      ${d.nutrition?.recipe?.length ? '<span class="badge badge-green">已维护</span>' : '<span class="badge badge-amber">未维护</span>'}
-    </button>`).join('');
-  list.querySelectorAll('[data-dish]').forEach((b) => {
-    b.addEventListener('click', () => {
-      st.selectedId = Number(b.dataset.dish);
-      renderDishList();
-      renderEditor();
-    });
+  const dishes = st.dishes;
+  const covered = dishes.filter((d) => d.nutrition?.recipe.length);
+  const allergens = dishes.filter((d) => d.nutrition?.allergens.length);
+  const rows = dishes
+    .map((d) => {
+      const n = d.nutrition || {};
+      return `<tr data-select="${d.id}"><td>${esc(d.name)}</td><td>${Math.round(n.calories || 0)} kcal</td><td>${n.protein || 0}g</td><td>${n.fat || 0}g</td>
+    <td><span class="badge ${n.allergens?.length ? 'badge-amber' : 'badge-gray'}">${esc(n.allergens?.join(' / ') || '未标注')}</span></td>
+    <td>${n.recipe?.length ? '<span class="badge badge-green">已标注</span>' : '待补全'}</td></tr>`;
+    })
+    .join('');
+  const root = st.root;
+  root.innerHTML = desk(
+    [
+      ['已标注菜品', covered.length + ' / ' + dishes.length, '按配方计算每份营养'],
+      ['含过敏原菜品', allergens.length + '道', '由原料标签推导'],
+      [
+        '平均热量',
+        covered.length
+          ? Math.round(total(covered, (d) => d.nutrition.calories) / covered.length) + ' kcal'
+          : '—',
+        '已标注菜品均值',
+      ],
+    ],
+    panel(
+      '菜品营养与过敏原台账',
+      table(['菜品名称', '热量', '蛋白质', '脂肪', '过敏原标签', '标注状态'], rows),
+      '<input class="compact" id="nt-search" placeholder="搜索菜品">',
+    ),
+    '营养素结构与编辑',
+    '',
+  );
+  root.querySelector('#nt-search').oninput = (e) =>
+    root
+      .querySelectorAll('[data-select]')
+      .forEach((row) => (row.hidden = !row.cells[0].textContent.includes(e.target.value)));
+  selectRows(root, (id) => {
+    st.selectedId = id;
+    const d = dishes.find((x) => x.id === id),
+      n = d.nutrition || {};
+    const kcal = (n.carb || 0) * 4 + (n.protein || 0) * 4 + (n.fat || 0) * 9;
+    root.querySelector('.side-body').innerHTML =
+      `<div class="inset food-line">${photo(d)}<div><b>${esc(d.name)}</b><small>当前选中菜品</small></div></div>
+      <h3 class="mt-16">宏量营养素</h3>${[
+        ['碳水化合物', n.carb, 4, '#e4a049'],
+        ['蛋白质', n.protein, 4, '#df7954'],
+        ['脂肪', n.fat, 9, '#e8b261'],
+      ]
+        .map(([t, g, k, c]) => {
+          const share = Math.round((100 * (g || 0) * k) / (kcal || 1));
+          return `<div class="mt-12">${line(t + '　' + share + '%', (g || 0) + 'g')}${bar(share, c)}</div>`;
+        })
+        .join(
+          '',
+        )}<h3 class="mt-16">过敏原标识</h3><div class="chips mt-8">${(n.allergens || []).map((a) => `<span class="badge badge-amber">${esc(a)}</span>`).join('') || '暂无标识'}</div>
+      <h3 class="mt-16">菜品标签</h3><p class="mt-8">${esc(d.taste_tags.join(' · '))}</p>`;
+    root.querySelector('.side-foot')?.remove();
+    root
+      .querySelector('.work-side')
+      .insertAdjacentHTML(
+        'beforeend',
+        `<div class="side-foot">${action('nt-edit', '编辑配方与营养标注', true)}</div>`,
+      );
+    root.querySelector('#nt-edit').onclick = renderEditor;
   });
+  (root.querySelector(`[data-select="${st.selectedId}"]`) || root.querySelector('[data-select]'))?.click();
 }
 
 function renderEditor() {
   const dish = st.dishes.find((d) => d.id === st.selectedId);
   if (!dish) return;
-  const box = document.getElementById('nt-editor');
-  const recipe = (dish.nutrition?.recipe || []).map((r) => ({ material_id: r.material_id, qty: r.qty_per_serving }));
+  const modal = openModal({ title: '营养标注', wide: true });
+  const box = modal.body;
+  const recipe = (dish.nutrition?.recipe || []).map((r) => ({
+    material_id: r.material_id,
+    qty: r.qty_per_serving,
+  }));
   box.innerHTML = `
     <div class="card-head">
       <div class="row"><span class="glyph-lg">${catGlyph(dish.category)}</span>
@@ -107,7 +122,10 @@ function renderEditor() {
       <input class="input input-sm recipe-qty" type="number" min="0.001" step="0.001" placeholder="每份用量" value="${qty}" />
       <button class="btn btn-ghost btn-sm recipe-del" title="删除">×</button>`;
     rowsBox.appendChild(row);
-    row.querySelector('.recipe-del').addEventListener('click', () => { row.remove(); updatePreview(); });
+    row.querySelector('.recipe-del').addEventListener('click', () => {
+      row.remove();
+      updatePreview();
+    });
     row.querySelectorAll('select, input').forEach((el) => el.addEventListener('input', updatePreview));
   };
 
@@ -119,10 +137,12 @@ function renderEditor() {
 
   function collect() {
     const rows = [...rowsBox.querySelectorAll('.recipe-row')];
-    return rows.map((r) => ({
-      material_id: Number(r.querySelector('.recipe-material').value),
-      qty: Number(r.querySelector('.recipe-qty').value),
-    })).filter((r) => r.material_id && r.qty > 0);
+    return rows
+      .map((r) => ({
+        material_id: Number(r.querySelector('.recipe-material').value),
+        qty: Number(r.querySelector('.recipe-qty').value),
+      }))
+      .filter((r) => r.material_id && r.qty > 0);
   }
 
   function updatePreview() {
@@ -133,7 +153,9 @@ function renderEditor() {
       const m = st.materials.find((x) => x.id === r.material_id);
       if (!m) return;
       const factor = (r.qty * 1000) / 100;
-      Object.keys(totals).forEach((k) => { totals[k] += Number(m.per_100g[k] || 0) * factor; });
+      Object.keys(totals).forEach((k) => {
+        totals[k] += Number(m.per_100g[k] || 0) * factor;
+      });
       (m.allergens || []).forEach((a) => allergens.add(a));
     });
     document.getElementById('nt-preview').innerHTML = `
@@ -144,7 +166,10 @@ function renderEditor() {
       <div class="nutrition-cell"><b>${Math.round(totals.sodium)}mg</b><span>钠</span></div>`;
     const totalQty = rows.reduce((s, r) => s + r.qty, 0);
     const totalEl = document.getElementById('nt-total');
-    if (totalEl) totalEl.textContent = rows.length ? `${rows.length} 种原料 · 合计 ${totalQty.toFixed(3)} kg/L` : '尚未添加原料';
+    if (totalEl)
+      totalEl.textContent = rows.length
+        ? `${rows.length} 种原料 · 合计 ${totalQty.toFixed(3)} kg/L`
+        : '尚未添加原料';
     document.getElementById('nt-allergens').innerHTML = rows.length
       ? `<div class="small"><b>过敏原：</b>${allergens.size ? [...allergens].map((a) => `<span class="badge badge-red">${esc(a)}</span>`).join(' ') : '<span class="muted">无常见过敏原</span>'}</div>`
       : '';
@@ -153,10 +178,16 @@ function renderEditor() {
 
   async function saveRecipe(e) {
     const rows = collect();
-    if (!rows.length) { toast('请至少添加一种原料', 'warn'); return; }
+    if (!rows.length) {
+      toast('请至少添加一种原料', 'warn');
+      return;
+    }
     const seen = new Set();
     for (const r of rows) {
-      if (seen.has(r.material_id)) { toast('同一原料不可重复添加', 'warn'); return; }
+      if (seen.has(r.material_id)) {
+        toast('同一原料不可重复添加', 'warn');
+        return;
+      }
       seen.add(r.material_id);
     }
     setBusy(e.target, true, '保存中…');
@@ -166,8 +197,8 @@ function renderEditor() {
       });
       dish.nutrition = data.nutrition;
       toast('配方已保存，营养标签已重算', 'success');
+      modal.close();
       renderDishList();
-      renderEditor();
     } catch (err) {
       toast(err.message, 'error');
       setBusy(e.target, false);

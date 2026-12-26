@@ -22,7 +22,7 @@ def verify(payload: PickupVerifyIn, request: Request,
     def action():
         return pickup_service.verify_pickup(db, user, payload, request)
 
-    return run_idempotent(db, key, f"POST /api/pickup/verify:{payload.pickup_code}", action)
+    return run_idempotent(db, key, f"POST /api/pickup/verify:{payload.pickup_code}", action, user)
 
 
 @router.post("/offline-sync")
@@ -34,4 +34,4 @@ def offline_sync(payload: OfflineSyncIn, request: Request,
     def action():
         return pickup_service.offline_sync(db, user, payload, request)
 
-    return run_idempotent(db, key, f"POST /api/pickup/offline-sync:{payload.terminal_id}", action)
+    return run_idempotent(db, key, f"POST /api/pickup/offline-sync:{payload.terminal_id}", action, user)

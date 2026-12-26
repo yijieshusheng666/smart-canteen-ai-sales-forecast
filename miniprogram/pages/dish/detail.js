@@ -34,17 +34,19 @@ Page({
         remaining,
         wait: item.estimated_wait_minutes || 0,
         soldout: item.status !== 'SELLING' || remaining <= 0,
-        nutrition: nutrition ? {
-          calories: Math.round(nutrition.calories),
-          protein: nutrition.protein,
-          fat: nutrition.fat,
-          carb: nutrition.carb,
-          sodium: Math.round(nutrition.sodium),
-          allergens: nutrition.allergens || [],
-        } : null,
+        nutrition: nutrition
+          ? {
+              calories: Math.round(nutrition.calories),
+              protein: nutrition.protein,
+              fat: nutrition.fat,
+              carb: nutrition.carb,
+              sodium: Math.round(nutrition.sodium),
+              allergens: nutrition.allergens || [],
+            }
+          : null,
       },
-      qty: store.cartQty(item.dish_id, menu.id),
-      max: Math.min(3, remaining),
+      qty: store.cartQty(item.id, menu.id),
+      max: Math.min(menu.max_qty || 3, remaining),
       closed: menu.status !== 'ORDERING',
       statusLabel: menu.status_label,
     });
@@ -59,6 +61,10 @@ Page({
     this.setData({ qty: res.qty });
   },
 
-  onPlus() { this.change(1); },
-  onMinus() { this.change(-1); },
+  onPlus() {
+    this.change(1);
+  },
+  onMinus() {
+    this.change(-1);
+  },
 });

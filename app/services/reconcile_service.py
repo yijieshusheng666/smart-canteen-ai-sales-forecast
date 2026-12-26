@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date
 
 from sqlalchemy.orm import Session
 
 from .. import models
-from ..common import BizError, audit, now
+from ..common import BizError, audit
 from ..deps import ensure_canteen_scope
+from ..database import lock_writes
 
 TIME_TOLERANCE_MINUTES = 5
-PAID_STATUSES = ("PAID", "PREPARING", "READY", "COMPLETED")
+PAID_STATUSES = ("PAID", "PREPARING", "READY", "COMPLETED", "NO_SHOW")
 
 
 def _confirmed_order_nos(db: Session, canteen_id: int, d: date) -> set[str]:
@@ -40,7 +41,7 @@ def compute_differences(db: Session, canteen_id: int, d: date) -> list[dict]:
             continue
         seen_orders.add(order.id)
         if p.status == "SUCCESS" and order.status in PAID_STATUSES:
-            if round(p.amount, 2) != round(order.amount, 2):
+            if p.amount - (p.refunded_amount or 0) != round(order.amount, 2):
                 diffs.append({
                     "type": "AMOUNT",
                     "order_no": order.order_no,
@@ -48,7 +49,7 @@ def compute_differences(db: Session, canteen_id: int, d: date) -> list[dict]:
                     "order_status": order.status,
                     "payment_status": p.status,
                     "order_amount": round(order.amount, 2),
-                    "payment_amount": round(p.amount, 2),
+                    "payment_amount": p.amount - (p.refunded_amount or 0),
                     "detail": "支付金额与订单金额不一致",
                 })
             if p.paid_at and order.paid_at:
@@ -73,7 +74,7 @@ def compute_differences(db: Session, canteen_id: int, d: date) -> list[dict]:
                 "order_status": order.status,
                 "payment_status": p.status,
                 "order_amount": round(order.amount, 2),
-                "payment_amount": round(p.amount, 2),
+                "payment_amount": p.amount - (p.refunded_amount or 0),
                 "detail": "渠道已支付但订单未更新为已支付",
             })
 
@@ -98,6 +99,7 @@ def compute_differences(db: Session, canteen_id: int, d: date) -> list[dict]:
 def run_reconciliation(db: Session, user: models.AppUser | None, canteen_id: int, d: date, request) -> dict:
     if user:
         ensure_canteen_scope(user, canteen_id)
+    lock_writes(db)
     diffs = compute_differences(db, canteen_id, d)
     settled = 0
     menus = db.query(models.Menu).filter_by(canteen_id=canteen_id, serve_date=d).all()

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-import threading
+import hashlib
+from fastapi.encoders import jsonable_encoder
+from .database import lock_writes
+from .money import round_money as round_money
 from datetime import date, datetime, time, timedelta
 
 from fastapi import Request
@@ -91,23 +94,18 @@ def save_idempotent_response(db: Session, key: str, endpoint: str, response: dic
     db.add(models.IdempotencyRecord(key=key, endpoint=endpoint, response_json=response))
 
 
-_IDEM_LOCK = threading.RLock()
-
-
-def run_idempotent(db: Session, key: str, endpoint: str, fn) -> dict:
-    """在进程内互斥地执行一次写操作，并按幂等键缓存返回体。
-
-    服务函数内部可以自行提交事务；成功后写入幂等记录并返回统一响应结构。
-    """
-    with _IDEM_LOCK:
-        cached = get_idempotent_response(db, key, endpoint)
-        if cached is not None:
-            return cached
-        data = fn()
-        response = ok(data)
-        save_idempotent_response(db, key, endpoint, response)
-        db.commit()
-        return response
+def run_idempotent(db: Session, key: str, endpoint: str, fn, user) -> dict:
+    # Bind cached responses to the actor, scope and environment.
+    scope = (user.id, user.role_mask, user.canteen_id, user.stall_id, config.DEMO_MODE)
+    key = hashlib.sha256(f"{scope}:{key}".encode()).hexdigest()
+    lock_writes(db)
+    cached = get_idempotent_response(db, key, endpoint)
+    if cached is not None:
+        return cached
+    response = jsonable_encoder(ok(fn()))
+    save_idempotent_response(db, key, endpoint, response)
+    db.commit()
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +126,7 @@ def audit(db: Session, user: models.AppUser | None, action: str, target_type: st
         action=action,
         target_type=target_type,
         target_id=str(target_id) if target_id is not None else "",
-        detail=detail or {},
+        detail=jsonable_encoder(detail or {}),
         ip=client_ip(request) if request else "",
     ))
 
@@ -136,8 +134,16 @@ def audit(db: Session, user: models.AppUser | None, action: str, target_type: st
 # ---------------------------------------------------------------------------
 # 杂项
 # ---------------------------------------------------------------------------
-def round_money(value: float) -> float:
-    return round(float(value or 0) + 1e-9, 2)
+def rules_for(canteen):
+    return {
+        "cutoff_minutes": config.CUTOFF_MINUTES_BEFORE_SLOT,
+        "max_qty": config.MAX_QTY_PER_DISH_PER_USER,
+        "auto_settle": True,
+        "unpaid_minutes": config.UNPAID_TIMEOUT_MINUTES,
+        "block_days": config.NO_SHOW_BLOCK_DAYS,
+        "no_show_limit": config.NO_SHOW_LIMIT,
+        **(canteen.rules or {}),
+    }
 
 
 def make_order_no() -> str:

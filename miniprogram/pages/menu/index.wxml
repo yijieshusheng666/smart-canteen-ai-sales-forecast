@@ -198,7 +198,7 @@
       <text class="label">口味备注（选填）</text>
       <textarea class="textarea" maxlength="128" placeholder="例如：少辣、不要香菜" value="{{note}}" bindinput="onNote"></textarea>
     </view>
-    <view class="cart-tip">③ 下单后 15 分钟内完成支付；未支付订单自动关闭并释放份数。截单后不可退改。</view>
+    <view class="cart-tip">③ 请按倒计时完成支付，未支付订单自动关闭并释放份数。截单后不可退改。</view>
     <view slot="footer" class="cart-foot">
       <view class="cf-total">
         <text class="cf-label">合计</text>

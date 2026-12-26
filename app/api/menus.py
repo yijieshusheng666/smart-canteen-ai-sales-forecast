@@ -6,12 +6,12 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from .. import config, models, security
-from ..common import BizError, audit, now, ok
+from ..common import BizError, ok, rules_for
 from ..database import get_db
 from ..deps import ensure_canteen_scope, get_current_user, require_perm
 from ..schemas import (DishCreateIn, DishUpdateIn, MenuItemStatusIn, MenuPublishIn,
                        NutritionIn)
-from ..services import menu_service, nutrition_service
+from ..services import menu_service, nutrition_service, prep_service
 from ..services.serializers import (dish_dict, estimated_wait, menu_dict, menu_item_dict,
                                     menu_slots, nutrition_dict)
 
@@ -25,7 +25,7 @@ def list_canteens(user: models.AppUser = Depends(get_current_user), db: Session 
     for c in rows:
         data.append({
             "id": c.id, "name": c.name, "campus_id": c.campus_id,
-            "open_hours": c.open_hours or {},
+            "open_hours": c.open_hours or {}, "rules": rules_for(c),
             "stalls": [{"id": s.id, "name": s.name, "capacity_per_hour": s.capacity_per_hour}
                        for s in c.stalls if s.status == "ACTIVE"],
         })
@@ -49,6 +49,9 @@ def menus_today(canteen_id: int = Query(...), meal_type: str | None = None,
                 slot: str | None = None,
                 user: models.AppUser = Depends(require_perm("menu_browse_order")),
                 db: Session = Depends(get_db)):
+    roles = set(security.roles_from_mask(user.role_mask))
+    if roles & {"PREP", "CANTEEN_ADMIN", "STOREKEEPER"} and "DINER" not in roles:
+        ensure_canteen_scope(user, canteen_id)
     d = serve_date or date.today()
     q = db.query(models.Menu).filter_by(canteen_id=canteen_id, serve_date=d)
     if meal_type:
@@ -67,6 +70,8 @@ def menus_today(canteen_id: int = Query(...), meal_type: str | None = None,
             next((s["value"] for s in slots if s["enabled"]), slots[0]["value"] if slots else ""))
         stalls_out = []
         for stall in db.query(models.Stall).filter_by(canteen_id=menu.canteen_id, status="ACTIVE").all():
+            if "PREP" in roles and not roles & {"DINER","CANTEEN_ADMIN","STOREKEEPER"} and user.stall_id != stall.id:
+                continue
             items = [i for i in menu.items if i.stall_id == stall.id]
             if not items:
                 continue
@@ -81,7 +86,7 @@ def menus_today(canteen_id: int = Query(...), meal_type: str | None = None,
                 "items": item_rows,
             })
         out.append({
-            "menu": menu_dict(menu),
+            "menu": {**menu_dict(menu), **rules_for(db.get(models.Canteen, canteen_id))},
             "slots": slots,
             "active_slot": active_slot,
             "stalls": stalls_out,
@@ -95,6 +100,10 @@ def list_menus(canteen_id: int | None = None,
                user: models.AppUser = Depends(get_current_user),
                db: Session = Depends(get_db)):
     q = db.query(models.Menu)
+    roles = security.roles_from_mask(user.role_mask)
+    if set(roles) & {"PREP", "CANTEEN_ADMIN", "STOREKEEPER"} and "DINER" not in roles:
+        ensure_canteen_scope(user, canteen_id or user.canteen_id)
+        q = q.filter_by(canteen_id=user.canteen_id)
     if canteen_id:
         q = q.filter_by(canteen_id=canteen_id)
     if serve_date:
@@ -103,7 +112,10 @@ def list_menus(canteen_id: int | None = None,
     for m in menus:
         menu_service.advance_menu_status(db, m)
     db.commit()
-    return ok({"menus": [menu_dict(m) for m in menus]})
+    return ok({"menus": [{**menu_dict(m), "items": [
+        {"name": i.dish.name, "dish_id": i.dish_id, "stall_id": i.stall_id,
+         "price": i.promo_price or i.dish.price, "planned_qty": i.planned_qty}
+        for i in m.items if "PREP" not in roles or set(roles) & {"DINER","CANTEEN_ADMIN","STOREKEEPER"} or i.stall_id == user.stall_id]} for m in menus]})
 
 
 @router.post("/menus")
@@ -205,10 +217,11 @@ def list_materials(user: models.AppUser = Depends(get_current_user),
     if not (security.has_perm(user.role_mask, "nutrition_label")
             or security.has_perm(user.role_mask, "inventory_purchase")):
         raise BizError(40301, "无权限执行该操作", http_status=403)
+    suppliers = prep_service.supplier_names(db, user.canteen_id) if user.canteen_id else {}
     rows = db.query(models.Material).order_by(models.Material.id).all()
     return ok({"materials": [{
         "id": m.id, "name": m.name, "unit": m.unit, "category": m.category,
-        "supplier": m.supplier, "safety_stock": m.safety_stock,
+        "supplier": suppliers.get(m.id, ""), "safety_stock": m.safety_stock,
         "allergens": m.allergens or [],
         "per_100g": {"calories": m.calories_100, "protein": m.protein_100,
                      "fat": m.fat_100, "carb": m.carb_100, "sodium": m.sodium_100},

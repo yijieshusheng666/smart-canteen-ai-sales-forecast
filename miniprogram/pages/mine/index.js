@@ -1,6 +1,6 @@
 const { api } = require('../../utils/api.js');
 const store = require('../../utils/store.js');
-const { getBaseUrl, setBaseUrl, DEFAULT_BASE } = require('../../config.js');
+const { getBaseUrl, setBaseUrl, DEFAULT_BASE, isDev } = require('../../config.js');
 const { icon } = require('../../utils/util.js');
 
 Page({
@@ -9,6 +9,7 @@ Page({
     entries: [],
     baseUrl: '',
     serverInput: '',
+    isDev,
     showServer: false,
   },
 
@@ -28,27 +29,38 @@ Page({
       const data = await api.get('/api/auth/me');
       store.setUser(data.user);
       this.apply(data.user);
-    } catch (err) { /* 保持本地会话 */ }
+    } catch (err) {
+      /* 保持本地会话 */
+    }
   },
 
   apply(u) {
     const entries = [];
     if (store.hasRole('DINER')) {
       entries.push({
-        key: 'orders', label: '我的订单', desc: '取餐码、退款与评价',
-        iconPath: icon('orders', '-on'), path: '/pages/orders/index',
+        key: 'orders',
+        label: '我的订单',
+        desc: '取餐码、退款与评价',
+        iconPath: icon('orders', '-on'),
+        path: '/pages/orders/index',
       });
     }
     if (store.hasRole('PREP')) {
       entries.push({
-        key: 'board', label: '备餐看板', desc: '大字备餐单 · 上架与剩餐登记',
-        iconPath: icon('board', '-on'), path: '/pages/prep/board',
+        key: 'board',
+        label: '备餐看板',
+        desc: '大字备餐单 · 上架与剩餐登记',
+        iconPath: icon('board', '-on'),
+        path: '/pages/prep/board',
       });
     }
     if (store.hasRole('PREP') || store.hasRole('CANTEEN_ADMIN')) {
       entries.push({
-        key: 'verify', label: '取餐核销', desc: '扫码或输入八位取餐码',
-        iconPath: icon('scan', '-on'), path: '/pages/prep/verify',
+        key: 'verify',
+        label: '取餐核销',
+        desc: '扫码或输入八位取餐码',
+        iconPath: icon('scan', '-on'),
+        path: '/pages/prep/verify',
       });
     }
     this.setData({
@@ -84,15 +96,17 @@ Page({
       wx.showToast({ title: '地址需以 http:// 或 https:// 开头', icon: 'none' });
       return;
     }
+    getApp().resetSession();
     setBaseUrl(url);
     this.setData({ baseUrl: getBaseUrl(), showServer: false });
-    wx.showToast({ title: '服务地址已保存', icon: 'success' });
+    wx.reLaunch({ url: '/pages/login/index' });
   },
 
   resetServer() {
+    getApp().resetSession();
     setBaseUrl(DEFAULT_BASE);
     this.setData({ baseUrl: getBaseUrl(), serverInput: getBaseUrl() });
-    wx.showToast({ title: '已恢复默认地址', icon: 'none' });
+    wx.reLaunch({ url: '/pages/login/index' });
   },
 
   async onLogout() {

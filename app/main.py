@@ -12,9 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config
-from .api import admin, auth, forecast, menus, orders, pickup, prep, reports, reviews
+from .api import admin, auth, forecast, menus, orders, pickup, prep, reports, reviews, settings
 from .common import BizError, fail_body, ok
-from .database import init_db
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from .database import engine, init_db, singleton
 from .scheduler import scheduler
 from .seed import seed_if_empty
 
@@ -27,12 +29,14 @@ logger = logging.getLogger("smart_canteen")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    try:
-        result = seed_if_empty()
-        logger.info("seed result: %s", result)
-    except Exception:
-        logger.exception("seed failed")
+    config.validate_config()
+    with singleton("startup", wait=True) as acquired:
+        if not acquired:
+            raise RuntimeError("数据库初始化超时")
+        init_db()
+        if config.DEMO_MODE:
+            logger.warning("演示环境，仅用于模拟支付和测试数据")
+            seed_if_empty()
     if config.SCHEDULER_ENABLED:
         scheduler.start()
     yield
@@ -48,7 +52,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+    allow_origins=config.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -85,16 +89,27 @@ async def unhandled_error_handler(request: Request, exc: Exception):
 
 @app.get("/api/health")
 def health():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        return JSONResponse(status_code=503, content=fail_body(50301, "数据库不可用", {"database": "down"}))
     return ok({
+        "database": "up",
+        "demo_mode": config.DEMO_MODE,
+        "settle_time": config.AUTO_SETTLE_TIME,
+        "interval": config.SCHEDULER_INTERVAL_SECONDS,
+        "idle_minutes": config.SESSION_IDLE_MINUTES,
+        "weather": "file" if config.WEATHER_FILE else ("mock" if config.DEMO_MODE else "disabled"),
         "app": config.APP_NAME,
         "version": config.APP_VERSION,
         "time": datetime.now().isoformat(timespec="seconds"),
-        "scheduler": "running" if config.SCHEDULER_ENABLED else "disabled",
+        "scheduler": "running" if scheduler.running else "disabled",
     })
 
 
 for router in (auth.router, menus.router, orders.router, pickup.router,
-               forecast.router, prep.router, reports.router, reviews.router, admin.router):
+               forecast.router, prep.router, reports.router, reviews.router, settings.router, admin.router):
     app.include_router(router)
 
 WEB_DIR = config.BASE_DIR / "web"
@@ -104,6 +119,12 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 @app.get("/")
 def index():
     return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/sw.js")
+def service_worker():
+    return FileResponse(WEB_DIR / "sw.js", media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.ico")

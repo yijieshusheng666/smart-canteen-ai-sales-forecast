@@ -5,47 +5,16 @@
 """
 from __future__ import annotations
 
-import csv
-import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 
-import pytest
-from fastapi.testclient import TestClient
 
-from app import config, models, security
+from app import models, security
 from app.database import SessionLocal
-from app.main import app
 from app.services import pickup_service
 
 PWD = "123456"
-
-
-@pytest.fixture(scope="session")
-def client():
-    with TestClient(app) as c:
-        yield c
-
-
-@pytest.fixture(scope="session")
-def tokens(client):
-    result = {}
-    for uid in ("diner01", "diner02", "diner03", "prep01", "manager01", "store01", "sys01", "nutri01"):
-        r = client.post("/api/auth/login", json={"campus_uid": uid, "password": PWD})
-        assert r.json()["code"] == 0, r.text
-        result[uid] = {"Authorization": f"Bearer {r.json()['data']['access_token']}"}
-    return result
-
-
-@pytest.fixture(scope="session")
-def seeded(client, tokens):
-    resp = client.get("/api/canteens", headers=tokens["diner01"]).json()
-    assert resp["code"] == 0
-    canteen = resp["data"]["canteens"][0]
-    dishes = client.get("/api/dishes", headers=tokens["diner01"]).json()["data"]["dishes"]
-    stalls = client.get("/api/stalls", params={"canteen_id": canteen["id"]}, headers=tokens["manager01"]).json()["data"]["stalls"]
-    return {"canteen": canteen, "dishes": dishes, "stalls": stalls}
 
 
 def publish_menu(client, manager_h, canteen_id, day_offset, meal, dish_qty_pairs):
@@ -115,7 +84,11 @@ def test_ac01_login_and_bind_phone(client, tokens):
 # AC-02 菜单展示
 # ---------------------------------------------------------------------------
 def test_ac02_menu_display(client, tokens, seeded):
-    r = client.get("/api/menus/today", params={"canteen_id": seeded["canteen"]["id"]},
+    cid = seeded["canteen"]["id"]
+    menus = client.get("/api/menus", params={"canteen_id": cid}, headers=tokens["diner01"]).json()["data"]["menus"]
+    # After dinner cutoff the next open menu may be tomorrow morning.
+    selected = next(m for m in menus if m["status"] == "ORDERING")
+    r = client.get("/api/menus/today", params={"canteen_id": cid,"serve_date":selected["serve_date"]},
                    headers=tokens["diner01"]).json()
     assert r["code"] == 0
     assert r["data"]["menus"], "演示菜单缺失"
@@ -467,7 +440,7 @@ def test_ac15_audit_and_ac22_payment_idempotency(client, tokens, seeded):
         payment = db.query(models.PaymentTransaction).filter_by(order_id=order["id"]).first()
         payload = {
             "payment_no": payment.payment_no, "callback_id": payment.callback_id,
-            "status": "SUCCESS", "amount": payment.amount, "channel": payment.channel,
+            "status": "SUCCESS", "amount": str(payment.amount), "channel": payment.channel,
             "sign": security.sign_callback(
                 payment.payment_no, payment.callback_id, "SUCCESS", payment.amount, payment.channel),
         }
@@ -495,7 +468,14 @@ def test_ac18_backtest(client, tokens, seeded):
     r = client.post("/api/forecasts/backtest", params={"canteen_id": seeded["canteen"]["id"], "days": 30},
                     headers=tokens["manager01"]).json()
     assert r["code"] == 0, r.text
-    data = r["data"]
+    from app.services import jobs
+    job_id = r["data"]["id"]
+    assert r["data"]["status"] == "QUEUED"
+    while jobs.process_next():
+        pass
+    job = client.get(f"/api/forecasts/jobs/{job_id}", headers=tokens["manager01"]).json()["data"]
+    assert job["status"] == "SUCCESS", job
+    data = job["result"]
     assert data["dish_models"] >= 5
     assert data["wmape"] is not None
     assert data["wmape"] <= 0.20, f"WMAPE {data['wmape']} 超过 20%"
@@ -507,7 +487,7 @@ def test_ac18_backtest(client, tokens, seeded):
 def test_system_admin_roles_and_models(client, tokens):
     users = client.get("/api/users", params={"page": 1, "size": 50}, headers=tokens["sys01"]).json()["data"]
     target = next(u for u in users["list"] if u["campus_uid"] == "diner08")
-    r = client.patch(f"/api/users/{target['id']}/roles", json={"roles": ["DINER", "PREP"]},
+    r = client.patch(f"/api/users/{target['id']}/roles", json={"roles": ["DINER", "PREP"], "canteen_id": 1, "stall_id": 1},
                      headers=tokens["sys01"])
     assert r.json()["code"] == 0
     assert "PREP" in r.json()["data"]["user"]["roles"]
@@ -515,6 +495,11 @@ def test_system_admin_roles_and_models(client, tokens):
                       headers=tokens["sys01"])
     assert r2.json()["code"] == 0
 
+    from app.services import jobs
+    if not client.get("/api/models", headers=tokens["sys01"]).json()["data"]["versions"]:
+        client.post("/api/forecasts/train?canteen_id=1", headers=tokens["manager01"])
+        while jobs.process_next():
+            pass
     models_resp = client.get("/api/models", headers=tokens["sys01"]).json()
     assert models_resp["code"] == 0
     assert models_resp["data"]["versions"], "模型版本应已生成"

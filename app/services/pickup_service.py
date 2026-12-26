@@ -1,38 +1,30 @@
 from __future__ import annotations
 
-import threading
+
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
 from .. import config, models, security
 from ..common import BizError, audit, now, slot_bounds
-from ..deps import ensure_canteen_scope
+from ..deps import ensure_canteen_scope, ensure_stall_scope
 from . import order_service
 
-_FAILS: dict[str, dict] = {}
-_FAILS_LOCK = threading.Lock()
+def _check_locked(db, code):
+    since = now() - timedelta(minutes=config.PICKUP_LOCK_MINUTES)
+    failures = db.query(models.AuditLog).filter(
+        models.AuditLog.target_id == code, models.AuditLog.action == "PICKUP_VERIFY_FAIL",
+        models.AuditLog.created_at >= since,
+    ).count()
+    if failures >= config.PICKUP_FAIL_LIMIT:
+        raise BizError(42216, "该取餐码校验失败次数过多，已临时锁定十分钟")
 
 
-def _check_locked(code: str) -> None:
-    with _FAILS_LOCK:
-        state = _FAILS.get(code)
-        if state and state.get("locked_until") and now() < state["locked_until"]:
-            raise BizError(42216, "该取餐码校验失败次数过多，已临时锁定十分钟")
-
-
-def _record_failure(db: Session, code: str) -> None:
-    with _FAILS_LOCK:
-        state = _FAILS.setdefault(code, {"count": 0, "locked_until": None})
-        state["count"] += 1
-        if state["count"] >= config.PICKUP_FAIL_LIMIT:
-            state["locked_until"] = now() + timedelta(minutes=config.PICKUP_LOCK_MINUTES)
-            state["count"] = 0
-
-
-def _clear_failure(code: str) -> None:
-    with _FAILS_LOCK:
-        _FAILS.pop(code, None)
+def _scope(user, order):
+    ensure_canteen_scope(user, order.canteen_id)
+    if "CANTEEN_ADMIN" not in security.roles_from_mask(user.role_mask):
+        for item in order.items:
+            ensure_stall_scope(user, item.stall_id)
 
 
 def _window(order: models.OrderMain) -> tuple[datetime, datetime]:
@@ -51,7 +43,8 @@ def _first_stall_name(db: Session, order: models.OrderMain) -> str:
         db.query(models.Stall)
         .join(models.MenuItem, models.MenuItem.stall_id == models.Stall.id)
         .join(models.OrderItem, models.OrderItem.dish_id == models.MenuItem.dish_id)
-        .filter(models.MenuItem.menu_id == order.menu_id, models.OrderItem.order_id == order.id)
+        .filter(models.MenuItem.menu_id == order.menu_id, models.OrderItem.order_id == order.id,
+                models.MenuItem.stall_id == models.OrderItem.stall_id)
         .first()
     )
     return stall.name if stall else ""
@@ -65,29 +58,28 @@ def _do_verify(db: Session, order: models.OrderMain, record: models.PickupRecord
     order.status = "COMPLETED"
     order.updated_at = now()
     for item in order.items:
-        order_service.commit_sold(db, order.menu_id, item.dish_id, item.qty)
+        order_service.commit_sold(db, order.menu_id, item.dish_id, item.qty, item.stall_id)
 
 
 def verify_pickup(db: Session, user: models.AppUser, payload, request) -> dict:
     code = (payload.pickup_code or "").strip().upper()
     if not code:
         raise BizError(40001, "取餐码不能为空")
-    _check_locked(code)
+    _check_locked(db, code)
 
     record = db.query(models.PickupRecord).filter_by(pickup_code=code).first()
     if not record:
-        _record_failure(db, code)
         audit(db, user, "PICKUP_VERIFY_FAIL", "pickup_code", code, {"reason": "not_found"}, request)
         db.commit()
         raise BizError(42217, "取餐码无效")
 
     order = db.get(models.OrderMain, record.order_id)
     if not order or not security.verify_pickup_code(code, order.order_no, order.user_id, order.created_at):
-        _record_failure(db, code)
         audit(db, user, "PICKUP_VERIFY_FAIL", "pickup_code", code, {"reason": "bad_signature"}, request)
         db.commit()
         raise BizError(42217, "取餐码无效")
 
+    _scope(user, order)
     if record.verified_at:
         raise BizError(40901, "该取餐码已核销", data={
             "first_verified_at": record.verified_at.isoformat(timespec="seconds"),
@@ -97,8 +89,6 @@ def verify_pickup(db: Session, user: models.AppUser, payload, request) -> dict:
 
     if order.status not in ("PAID", "PREPARING", "READY"):
         raise BizError(42218, "订单当前状态不可核销")
-    ensure_canteen_scope(user, order.canteen_id)
-
     at = now()
     force = bool(getattr(payload, "force", False))
     if not _in_window(order, at):
@@ -114,10 +104,9 @@ def verify_pickup(db: Session, user: models.AppUser, payload, request) -> dict:
               {"slot": order.pickup_slot, "verified_at": at.isoformat(timespec="seconds")}, request)
 
     _do_verify(db, order, record, user, at, payload.channel or "MANUAL")
-    _clear_failure(code)
     audit(db, user, "PICKUP_VERIFY", "order", order.id,
           {"pickup_code": code, "channel": payload.channel or "MANUAL"}, request)
-    db.commit()
+    db.flush()
     return {
         "order_id": order.id,
         "order_no": order.order_no,
@@ -141,6 +130,8 @@ def offline_sync(db: Session, user: models.AppUser, payload, request) -> dict:
         code = (rec.pickup_code or "").strip().upper()
         if not code or not rec.verified_at:
             continue
+        if rec.verified_at.tzinfo:
+            rec.verified_at = rec.verified_at.astimezone().replace(tzinfo=None)
         valid_count += 1
         if code not in grouped or rec.verified_at < grouped[code]:
             grouped[code] = rec.verified_at
@@ -156,9 +147,14 @@ def offline_sync(db: Session, user: models.AppUser, payload, request) -> dict:
         if not order or not security.verify_pickup_code(code, order.order_no, order.user_id, order.created_at):
             failed.append({"pickup_code": code, "reason": "取餐码签名校验失败"})
             continue
+        try:
+            _scope(user, order)
+        except BizError:
+            failed.append({"pickup_code": code, "reason": "超出核销范围"})
+            continue
         if record.verified_at:
             duplicated += 1
-            if at < record.verified_at:
+            if _in_window(order, at) and at < record.verified_at:
                 record.verified_at = at  # 重复记录以最早时间为准
             continue
         if order.status not in ("PAID", "PREPARING", "READY"):
@@ -172,7 +168,7 @@ def offline_sync(db: Session, user: models.AppUser, payload, request) -> dict:
 
     audit(db, user, "PICKUP_OFFLINE_SYNC", "terminal", payload.terminal_id,
           {"synced": synced, "duplicated": duplicated, "failed": len(failed)}, request)
-    db.commit()
+    db.flush()
     return {
         "terminal_id": payload.terminal_id,
         "synced": synced,

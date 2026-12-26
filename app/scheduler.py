@@ -7,13 +7,20 @@ from datetime import date, datetime
 
 from . import config, models
 from .common import now
-from .database import SessionLocal
+from .database import SessionLocal, singleton
 from .services import forecast_service, menu_service, order_service, reconcile_service
 
 logger = logging.getLogger("smart_canteen.scheduler")
 
 
 def tick(db) -> dict:
+    with singleton("scheduler") as acquired:
+        if not acquired:
+            return {"skipped": True}
+        return _tick(db)
+
+
+def _tick(db):
     stats = {
         "closed_orders": order_service.close_expired_orders(db),
         "menus_advanced": 0,
@@ -29,7 +36,7 @@ def tick(db) -> dict:
         if menu.status == "CUTOFF":
             existing = db.query(models.ForecastTask).filter_by(
                 canteen_id=menu.canteen_id, serve_date=menu.serve_date, meal_type=menu.meal_type
-            ).first()
+            ).filter(models.ForecastTask.status == "SUCCESS", models.ForecastTask.started_at >= menu.cutoff_at).first()
             if not existing:
                 try:
                     forecast_service.run_forecast(
@@ -55,12 +62,19 @@ def tick(db) -> dict:
         ).all()
         canteens = {m.canteen_id for m in menus}
         for cid in canteens:
+            if not (db.get(models.Canteen, cid).rules or {}).get("auto_settle", True):
+                continue
             try:
                 result = reconcile_service.run_reconciliation(db, None, cid, today, None)
                 stats["settled"] += result.get("menus_settled", 0)
             except Exception as exc:
                 db.rollback()
                 logger.warning("auto reconcile failed: %s", exc)
+    from datetime import timedelta
+    db.query(models.LoginSession).filter(
+        models.LoginSession.last_activity <= now() - timedelta(minutes=config.SESSION_IDLE_MINUTES)
+    ).delete()
+    db.commit()
     return stats
 
 
@@ -70,11 +84,18 @@ class BackgroundScheduler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    @property
+    def running(self):
+        return bool(self._thread and self._thread.is_alive())
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
+        self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="smart-canteen-scheduler", daemon=True)
         self._thread.start()
+        self._models = threading.Thread(target=self._process_jobs, name="model-worker", daemon=True)
+        self._models.start()
         logger.info("scheduler started, interval=%ss", self.interval)
 
     def stop(self):
@@ -82,6 +103,14 @@ class BackgroundScheduler:
         if self._thread:
             self._thread.join(timeout=3)
         logger.info("scheduler stopped")
+
+    def _process_jobs(self):
+        from .services.jobs import process_next
+        while not self._stop.wait(2):
+            try:
+                process_next()
+            except Exception:
+                logger.exception("model queue failed")
 
     def _run(self):
         while not self._stop.wait(self.interval):
@@ -96,3 +125,18 @@ class BackgroundScheduler:
 
 
 scheduler = BackgroundScheduler(config.SCHEDULER_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    from .database import init_db
+    config.validate_config()
+    with singleton("startup", wait=True) as acquired:
+        if not acquired:
+            raise RuntimeError("数据库初始化超时")
+        init_db()
+    scheduler.start()
+    try:
+        while scheduler.running:
+            time.sleep(2)
+    finally:
+        scheduler.stop()

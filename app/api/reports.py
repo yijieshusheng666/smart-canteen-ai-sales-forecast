@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+from sqlalchemy import func
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
-from .. import models
+from .. import models, config, security
 from ..common import BizError, ok
 from ..database import get_db
 from ..deps import ensure_canteen_scope, require_perm
@@ -30,7 +31,8 @@ def daily_report(date_: date | None = Query(None, alias="date"),
                  db: Session = Depends(get_db)):
     d = date_ or date.today()
     cid = _canteen_id(user, canteen_id)
-    ensure_canteen_scope(user, cid)
+    if not set(security.roles_from_mask(user.role_mask)) & {"SYS_ADMIN", "NUTRITIONIST"}:
+        ensure_canteen_scope(user, cid)
     return ok(report_service.daily_report(db, cid, d))
 
 
@@ -45,7 +47,8 @@ def export_daily(request: Request,
         raise BizError(40006, "导出需二次确认：请传入 confirm=true")
     d = date_ or date.today()
     cid = _canteen_id(user, canteen_id)
-    ensure_canteen_scope(user, cid)
+    if not set(security.roles_from_mask(user.role_mask)) & {"SYS_ADMIN", "NUTRITIONIST"}:
+        ensure_canteen_scope(user, cid)
     text, filename = report_service.export_daily_csv(db, user, cid, d, request)
     return Response(
         content=text.encode("utf-8"),
@@ -91,3 +94,35 @@ def confirm_difference(payload: DifferenceConfirmIn, request: Request,
         db, user, payload.canteen_id, payload.serve_date, payload.order_no,
         payload.note or "", request,
     ))
+
+
+@router.get("/reconciliation/summary")
+def summary(date_: date = Query(alias="date"), user=Depends(require_perm("reconcile")),
+            db: Session = Depends(get_db)):
+    cid = user.canteen_id
+    o, p = models.OrderMain, models.PaymentTransaction
+    start = date_ - timedelta(days=6)
+    scope = (o.canteen_id == cid, o.serve_date.between(start, date_), o.menu_id.isnot(None))
+    orders = db.query(o.serve_date, func.sum(o.amount), func.count(o.id)).filter(
+        *scope, o.status.in_(reconcile_service.PAID_STATUSES)).group_by(o.serve_date)
+    ledger = {day: {"system": value, "count": count} for day, value, count in orders}
+    payments = db.query(o.serve_date, p.channel, func.sum(p.amount), func.sum(p.refunded_amount)).join(
+        o, o.id == p.order_id).filter(*scope, p.status == "SUCCESS").group_by(o.serve_date, p.channel)
+    channels = {}
+    for day, channel, amount, refund in payments:
+        item = ledger.setdefault(day, {"system": 0, "count": 0})
+        net = amount - (refund or 0)
+        item["paid"] = item.get("paid", 0) + net
+        if day == date_:
+            channels[config.PAY_CHANNEL_LABELS.get(channel, channel)] = net
+    rows = []
+    for i in range(7):
+        day = date_ - timedelta(days=i)
+        row = {"date": day, "system": 0, "paid": 0, "count": 0, **ledger.get(day, {})}
+        row["gap"] = row["system"] - row["paid"]
+        rows.append(row)
+    last = db.query(models.AuditLog).filter(
+        models.AuditLog.action == "RECONCILE_RUN", models.AuditLog.target_id.like(f"%:{cid}")
+    ).order_by(models.AuditLog.id.desc()).first()
+    return ok({"rows": rows, "channels": channels, "last": last.created_at if last else None,
+               "operator": last.user_id if last else None})

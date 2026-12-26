@@ -1,8 +1,18 @@
-import { api } from '../api.js';
 import {
-  icon,
-  esc, money, todayISO, statusBadge, toast, confirmDialog, setBusy, emptyState,
-} from '../ui.js';
+  desk,
+  table,
+  currentCanteen,
+  action,
+  bar,
+  panel,
+  dateKey,
+  line,
+  message,
+  selectRows,
+} from '../layout.js';
+import { pct, fmtDateTime } from '../ui.js';
+import { api } from '../api.js';
+import { icon, esc, money, todayISO, statusBadge, toast, confirmDialog, setBusy, emptyState } from '../ui.js';
 
 const st = { root: null, ctx: null, canteenId: null, date: todayISO(), diffs: [] };
 
@@ -12,65 +22,116 @@ export async function renderAdminReconcile(root, ctx) {
   st.root = root;
   st.ctx = ctx;
   st.canteenId = ctx.state.user.canteen_id || ctx.state.canteenId;
-  root.innerHTML = `
-    <div class="page-head">
-      <div><h1>对账</h1><div class="desc">以支付渠道流水与系统订单双向比对。差异分为金额、状态、时间三类，进入待处理列表并告警。</div></div>
-      <div class="page-actions">
-        <input class="input w-160" type="date" id="rc-date" value="${st.date}" />
-        <button class="btn btn-ghost" id="rc-refresh">${icon('search')}查询差异</button>
-        <button class="btn" id="rc-run">运行对账</button>
-      </div>
-    </div>
-    <div id="rc-stage"><div class="skeleton" style="height:200px"></div></div>`;
-  document.getElementById('rc-date').addEventListener('change', (e) => { st.date = e.target.value; load(); });
-  document.getElementById('rc-refresh').addEventListener('click', load);
-  document.getElementById('rc-run').addEventListener('click', runReconcile);
+  st.date = dateKey();
   await load();
 }
 
 async function load() {
-  const stage = document.getElementById('rc-stage');
-  try {
-    const data = await api.get('/api/reconciliation/differences', { canteen_id: st.canteenId, date: st.date });
-    st.diffs = data.differences || [];
-    render(data);
-  } catch (err) {
-    stage.innerHTML = `<div class="card">${emptyState('查询失败', err.message, '!')}</div>`;
-  }
+  const root = st.root;
+  const query = { canteen_id: st.canteenId, date: st.date };
+  const [data, summary] = await Promise.all([
+    api.get('/api/reconciliation/differences', query),
+    api.get('/api/reconciliation/summary', { date: st.date }),
+  ]);
+  if (!root.isConnected) return;
+  st.diffs = data.differences;
+  const r = summary.rows[0];
+  const rules = currentCanteen().rules;
+  const side = `<div class="inset"><b>每日 ${esc(st.ctx.state.environment.settle_time)} 自动对账</b>
+    ${line('开启', '<input aria-label="自动对账" type="checkbox" id="auto" class="switch" ' + (rules.auto_settle ? 'checked' : '') + '>')}</div>
+    <hr class="rule"><h3>渠道对账分布</h3>
+    ${
+      Object.entries(summary.channels)
+        .map(
+          ([k, v]) => `<div class="mt-16">${line(esc(k), pct(v / r.paid))}${bar((100 * v) / r.paid)}</div>`,
+        )
+        .join('') || message('当日无成功支付流水')
+    }
+    <hr class="rule"><h3>对账信息</h3>
+    ${line('操作人', summary.last ? (summary.operator ? '用户 #' + summary.operator : '系统调度器') : '—')}
+    ${line('最后对账时间', fmtDateTime(summary.last))}<p class="muted tiny mt-16">仅统计本系统有菜单归属的支付和退款。</p>`;
+  const rows = summary.rows
+    .map(
+      (day, i) =>
+        `<tr data-select="${i}"><td>${day.date}</td><td>${day.count} 笔</td><td>${money(day.system)}</td><td>${money(day.paid)}</td><td>${money(day.gap)}</td><td>${day.gap ? '<span class="badge badge-amber">待复核</span>' : day.count ? '<span class="badge badge-green">总额一致</span>' : '—'}</td></tr>`,
+    )
+    .join('');
+  root.innerHTML = desk(
+    [
+      ['系统应收总额', money(r.system), '当日净额'],
+      ['渠道实收总额', money(r.paid), '对账差异 ' + money(r.gap)],
+      ['待处理差异单', data.pending.length + '笔', '逐笔核对支付记录'],
+    ],
+    panel(
+      '每日对账批次与流水明细',
+      table(['对账日期', '支付笔数', '系统金额', '渠道金额', '差额', '金额核对'], rows),
+      `<div class="tools">${action('rc-refresh', '刷新') + action('rc-export', icon('download') + ' 导出')}</div>`,
+    ) + '<div id="rc-stage"></div>',
+    '对账策略与操作',
+    side,
+    action('rc-run', '立即执行人工对账', true),
+  );
+  root.querySelector('#rc-run').onclick = runReconcile;
+  root.querySelector('#rc-refresh').onclick = load;
+  root.querySelector('#auto').onchange = async (e) => {
+    const el = e.target;
+    try {
+      currentCanteen().rules = await api.put('/api/canteen-rules', { ...rules, auto_settle: el.checked });
+      toast('对账策略已保存', 'success');
+    } catch (err) {
+      el.checked = !el.checked;
+      toast(err.message, 'error');
+    }
+  };
+  root.querySelector('#rc-export').onclick = () => {
+    const csv =
+      '日期,支付笔数,系统金额,渠道金额,差额\n' +
+      summary.rows.map((d) => [d.date, d.count, d.system, d.paid, d.gap].join(',')).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }));
+    a.download = '对账-' + st.date + '.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  selectRows(root, (i) => {
+    st.date = summary.rows[i].date;
+    st.ctx.state.date = st.date;
+    document.getElementById('day').value = st.date;
+    load();
+  });
+  if (st.diffs.length) render(data);
 }
 
 function render(data) {
   const stage = document.getElementById('rc-stage');
-  const pending = data.pending || [];
-  const gapAmount = st.diffs.reduce((s, d) => {
-    if (d.order_amount === undefined || d.payment_amount === undefined) return s;
-    return s + Math.abs(Number(d.order_amount) - Number(d.payment_amount));
-  }, 0);
   stage.innerHTML = `
-    <div class="grid grid-4 mb-16">
-      <div class="stat"><div class="label">差异笔数</div><div class="value">${st.diffs.length}</div><div class="foot">待确认 ${pending.length} 笔</div></div>
-      <div class="stat ${gapAmount > 0 ? 'red' : ''}"><div class="label">差异金额</div><div class="value">${money(gapAmount)}</div><div class="foot">订单与渠道金额差绝对值合计</div></div>
-      <div class="stat ${pending.length ? 'red' : 'green'}"><div class="label">对账状态</div><div class="value value-text">${pending.length ? '存在差异' : '账实一致'}</div><div class="foot">${esc(st.date)}</div></div>
-      <div class="stat blue"><div class="label">核对范围</div><div class="value value-text">渠道流水 × 订单</div><div class="foot">系统内支付流水</div></div>
-    </div>
-    ${pending.length ? `<div class="verify-result fail mb-16"><h4>${icon('alert')}存在待处理差异</h4><div class="small">差异订单需逐笔确认，确认结果留痕。请核对渠道流水后处理。</div></div>` : ''}
     <div class="card">
       <div class="card-head"><h3>差异明细</h3><span class="hint">未确认的差异行标红</span></div>
       <div class="card-body">
-        ${st.diffs.length ? `<div class="table-wrap"><table class="table">
+        ${
+          st.diffs.length
+            ? `<div class="table-wrap"><table class="table">
           <thead><tr><th>类型</th><th>订单号</th><th>订单状态</th><th class="num">订单金额</th><th class="num">渠道金额</th><th>说明</th><th class="actions">操作</th></tr></thead>
-          <tbody>${st.diffs.map((d) => `<tr class="${d.confirmed ? '' : 'row-danger'}">
+          <tbody>${st.diffs
+            .map(
+              (d) => `<tr class="${d.confirmed ? '' : 'row-danger'}">
             <td><span class="badge badge-red">${esc(TYPE_LABEL[d.type] || d.type)}</span></td>
             <td class="mono small">${esc(d.order_no)}</td>
             <td>${statusBadge(d.order_status, d.order_status)}</td>
             <td class="num">${d.order_amount !== undefined ? money(d.order_amount) : '—'}</td>
             <td class="num">${d.payment_amount !== undefined ? money(d.payment_amount) : '—'}</td>
             <td class="small">${esc(d.detail || '')}${d.gap_minutes ? `（相差 ${d.gap_minutes} 分钟）` : ''}</td>
-            <td class="actions">${d.confirmed
-              ? '<span class="badge badge-green">已确认</span>'
-              : `<button class="btn btn-ghost btn-sm" data-confirm="${esc(d.order_no)}">确认差异</button>`}</td>
-          </tr>`).join('')}</tbody>
-        </table></div>` : emptyState('未发现对账差异', '当前日期渠道流水与系统订单一致。', '✓')}
+            <td class="actions">${
+              d.confirmed
+                ? '<span class="badge badge-green">已确认</span>'
+                : `<button class="btn btn-ghost btn-sm" data-confirm="${esc(d.order_no)}">确认差异</button>`
+            }</td>
+          </tr>`,
+            )
+            .join('')}</tbody>
+        </table></div>`
+            : emptyState('未发现对账差异', '当前日期渠道流水与系统订单一致。', '✓')
+        }
       </div>
     </div>`;
   stage.querySelectorAll('[data-confirm]').forEach((btn) => {
@@ -107,7 +168,10 @@ async function confirmDiff(orderNo, btn) {
   setBusy(btn, true, '确认中…');
   try {
     await api.post('/api/reconciliation/confirm', {
-      canteen_id: st.canteenId, serve_date: st.date, order_no: orderNo, note: '财务/管理员核对确认',
+      canteen_id: st.canteenId,
+      serve_date: st.date,
+      order_no: orderNo,
+      note: '财务/管理员核对确认',
     });
     toast('差异已确认', 'success');
     await load();

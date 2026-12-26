@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
-from . import common, models, security
+from . import config, common, models, security
 from .common import BizError
 from .database import get_db
 
@@ -15,15 +16,37 @@ def _bearer(request: Request) -> str:
     return header[7:].strip()
 
 
+def validate_session(db, payload):
+    stamp = common.now()
+    sid = payload.get("sid")
+    touched = db.query(models.LoginSession).filter(
+        models.LoginSession.id == sid,
+        models.LoginSession.user_id == int(payload["sub"]),
+        models.LoginSession.last_activity > stamp - timedelta(minutes=config.SESSION_IDLE_MINUTES),
+    ).update({"last_activity": stamp}, synchronize_session=False)
+    db.commit()
+    if not touched:
+        raise BizError(40102, "会话已退出或空闲超时，请重新登录", http_status=401)
+    return sid
+
+
 def get_current_user(request: Request, db: Session = Depends(get_db)) -> models.AppUser:
     token = _bearer(request)
     try:
         payload = security.decode_token(token, "access")
     except Exception:
         raise BizError(40102, "访问令牌无效或已过期", http_status=401)
+    request.state.sid = validate_session(db, payload)
     user = db.get(models.AppUser, int(payload.get("sub", 0)))
     if not user or user.status != "ACTIVE":
         raise BizError(40103, "账号不存在或已停用", http_status=401)
+    roles = set(security.roles_from_mask(user.role_mask))
+    if roles & {"CANTEEN_ADMIN", "STOREKEEPER", "PREP"}:
+        ensure_canteen_scope(user, user.canteen_id)
+        if "PREP" in roles:
+            stall = db.get(models.Stall, user.stall_id) if user.stall_id else None
+            if not stall or stall.status != "ACTIVE" or stall.canteen_id != user.canteen_id:
+                raise BizError(40303, "请联系管理员配置有效档口", http_status=403)
     return user
 
 
@@ -37,11 +60,11 @@ def require_perm(perm: str, write: bool = False):
 
 def ensure_canteen_scope(user: models.AppUser, canteen_id: int) -> None:
     """食堂管理员/库管的数据范围校验：本人所属食堂。"""
-    if user.canteen_id and user.canteen_id != canteen_id:
+    if not user.canteen_id or user.canteen_id != canteen_id:
         raise BizError(40302, "超出本食堂数据范围", http_status=403)
 
 
 def ensure_stall_scope(user: models.AppUser, stall_id: int | None) -> None:
     """备餐员的数据范围校验：本档口。"""
-    if user.stall_id and stall_id and user.stall_id != stall_id:
+    if not user.stall_id or user.stall_id != stall_id:
         raise BizError(40303, "超出本档口数据范围", http_status=403)

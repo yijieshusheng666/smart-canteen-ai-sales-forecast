@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from decimal import Decimal
 import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
@@ -30,10 +31,10 @@ def verify_password(raw: str, hashed: str) -> bool:
         return False
 
 
-def _token(user_id: int, role_mask: int, token_type: str, expires_delta: timedelta) -> str:
+def _token(user_id: int, role_mask: int, sid: str, token_type: str, expires_delta: timedelta) -> str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": str(user_id),
+        "sub": str(user_id), "sid": sid,
         "role_mask": role_mask,
         "type": token_type,
         "iat": now,
@@ -42,12 +43,12 @@ def _token(user_id: int, role_mask: int, token_type: str, expires_delta: timedel
     return jwt.encode(payload, config.JWT_SECRET, algorithm=config.JWT_ALGORITHM)
 
 
-def create_access_token(user_id: int, role_mask: int) -> str:
-    return _token(user_id, role_mask, "access", timedelta(minutes=config.ACCESS_TOKEN_MINUTES))
+def create_access_token(user_id: int, role_mask: int, sid: str) -> str:
+    return _token(user_id, role_mask, sid, "access", timedelta(minutes=config.ACCESS_TOKEN_MINUTES))
 
 
-def create_refresh_token(user_id: int, role_mask: int) -> str:
-    return _token(user_id, role_mask, "refresh", timedelta(days=config.REFRESH_TOKEN_DAYS))
+def create_refresh_token(user_id: int, role_mask: int, sid: str) -> str:
+    return _token(user_id, role_mask, sid, "refresh", timedelta(days=config.REFRESH_TOKEN_DAYS))
 
 
 def decode_token(token: str, expected_type: str = "access") -> dict:
@@ -130,11 +131,11 @@ def verify_pickup_code(code: str, order_no: str, user_id: int, created_at: datet
 # ---------------------------------------------------------------------------
 # 支付回调签名
 # ---------------------------------------------------------------------------
-def _callback_message(payment_no: str, callback_id: str, status: str, amount: float, channel: str) -> bytes:
+def _callback_message(payment_no: str, callback_id: str, status: str, amount: Decimal, channel: str) -> bytes:
     return f"{payment_no}|{callback_id}|{status}|{amount:.2f}|{channel}".encode()
 
 
-def sign_callback(payment_no: str, callback_id: str, status: str, amount: float, channel: str) -> str:
+def sign_callback(payment_no: str, callback_id: str, status: str, amount: Decimal, channel: str) -> str:
     return hmac.new(
         config.PAYMENT_CALLBACK_SECRET.encode(),
         _callback_message(payment_no, callback_id, status, amount, channel),
@@ -142,7 +143,7 @@ def sign_callback(payment_no: str, callback_id: str, status: str, amount: float,
     ).hexdigest()
 
 
-def verify_callback_sign(payment_no: str, callback_id: str, status: str, amount: float, channel: str, sign: str) -> bool:
+def verify_callback_sign(payment_no: str, callback_id: str, status: str, amount: Decimal, channel: str, sign: str) -> bool:
     expected = sign_callback(payment_no, callback_id, status, amount, channel)
     return hmac.compare_digest((sign or "").lower(), expected)
 
