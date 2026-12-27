@@ -1,8 +1,0 @@
-{
-  "navigationBarTitleText": "备餐看板",
-  "enablePullDownRefresh": true,
-  "usingComponents": {
-    "sheet": "/components/sheet/index",
-    "empty": "/components/empty/index"
-  }
-}

@@ -1,6 +1,6 @@
 # 智膳 · SMART-CANTEEN
 
-FastAPI、SQLAlchemy、scikit-learn、原生 ES Modules 和微信小程序实现的食堂预订系统。业务流程覆盖菜单排期、下单、支付、销量预测、备餐、取餐核销、评价、采购、经营复盘和对账。
+FastAPI、SQLAlchemy、scikit-learn 和原生 ES Modules 实现的 Web 食堂预订系统。统一使用浏览器端，不再维护独立移动客户端；保留基础响应式布局和 Web 弱网支持。业务流程覆盖菜单排期、下单、支付、销量预测、备餐、取餐核销、评价、采购、经营复盘和对账。
 
 ## 本地演示
 
@@ -17,14 +17,14 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 演示账号统一使用 `123456`。登录页可选择账号，左侧跨岗位入口会在确认后退出当前会话并登录相应演示账号。正式环境按实际授权显示导航。多档口订单由食堂管理员统一核销，备餐员只能核销本档口的订单。
 
-| 账号 | 岗位 | Web 主要操作 | 小程序 |
-| --- | --- | --- | --- |
-| diner01 | 就餐者 | 就餐点餐、我的订单、取餐码、退订和评价 | 点餐、支付、订单、取餐码、评价 |
-| prep01 | 备餐员 | 备餐看板、出餐进度、核销、剩餐登记 | 备餐、核销 |
-| manager01 | 食堂管理员 | 菜单排期、AI 预测、订单、经营复盘、财务对账、评价、备餐核销 | 核销 |
-| store01 | 库管采购员 | 库存、供应商、采购申请、出库 | 个人信息 |
-| nutri01 | 营养师 | 配方、营养与过敏原 | 个人信息 |
-| sys01 | 系统管理员 | 系统设置、角色、词库、模型版本、审计日志 | 个人信息 |
+| 账号 | 岗位 | Web 主要操作 |
+| --- | --- | --- |
+| diner01 | 就餐者 | 就餐点餐、支付、我的订单、取餐码、退订和评价 |
+| prep01 | 备餐员 | 备餐看板、出餐进度、核销、剩餐登记 |
+| manager01 | 食堂管理员 | 菜单排期、AI 预测、订单、经营复盘、财务对账、评价、备餐核销 |
+| store01 | 库管采购员 | 库存、供应商、采购申请、出库 |
+| nutri01 | 营养师 | 配方、营养与过敏原 |
+| sys01 | 系统管理员 | 系统设置、角色、词库、模型版本、审计日志 |
 
 `diner02` 用于体验首次绑定手机号。演示支付和校园卡不会扣款。当前身份验证使用本地用户表，尚未接入学校统一身份系统。演示环境含公开账号和模拟签名，限在隔离环境使用。
 
@@ -76,7 +76,7 @@ python -m alembic check
 
 正式支付需接入商户适配器。网关未配置时发起支付仅生成 `PENDING` 记录，无模拟到账。应用使用 Bearer 令牌和幂等键访问以下接口。
 
-1. `POST /checkout` 接收 `payment_no`、`order_no`、`amount`（元，两位小数）和 `channel`。Web 使用返回的 HTTPS `checkout_url`，小程序使用 `wx_payment` 内的微信支付参数。
+1. `POST /checkout` 接收 `payment_no`、`order_no`、`amount`（元，两位小数）和 `channel`。商户适配器必须返回有效的 HTTPS `checkout_url`，浏览器跳转完成支付；微信支付、支付宝等渠道可通过各自的网页收银台接入。
 2. 商户服务向 `POST /api/payments/callback` 异步提交 `payment_no`、`callback_id`、`status`、`amount`、`channel`、`sign`。签名为前五个字段按上述顺序以 `|` 连接、金额保留两位小数后，使用 `PAYMENT_CALLBACK_SECRET` 计算的 HMAC-SHA256 十六进制值。以服务端确认到账后的订单状态为准。
 3. `POST /refund` 接收 `payment_no`、`amount`。仅当返回 `status=SUCCESS` 和匹配的支付单号时提交退款。渠道须支持幂等重试。超时或金额不符时核查原始流水。
 
@@ -94,7 +94,7 @@ python -m alembic check
 
 Web 端在 HTTPS 或 localhost 下注册 Service Worker，仅缓存应用外壳和静态资源。在线支付成功或打开取餐凭证后，当前标签页可在弱网时显示最近的有效取餐码。缓存最晚在取餐时段结束或空闲期限到达时失效，退出登录时清除。离线展示无法实时获知退款或核销结果，以现场服务端校验为准。
 
-微信开发者工具导入项目根目录，配置 `project.config.json` 的 AppID 和 `miniprogram/config.js` 的请求域名。`develop` 默认连接本机 8000，可通过调试入口调整。`trial`、`release` 分别使用固定 HTTPS 域名，需替换 `.invalid` 占位并在微信后台配置合法域名，未配置时客户端拒绝发送请求。
+备餐核销工作台支持扫码枪或手动输入八位取餐码、离线排队及恢复网络后的批量同步。Web 版无需微信开发者工具、AppID 或独立客户端配置。
 
 ## 项目结构与测试
 
@@ -103,15 +103,14 @@ Web 端在 HTTPS 或 localhost 下注册 Service Worker，仅缓存应用外壳�
 | `app/api/`、`app/services/` | 接口、授权、业务服务和预测任务 |
 | `app/config.py`、`app/database.py`、`app/models.py` | 环境配置、数据库和实体 |
 | `web/` | Web 工作台、菜品示例图、静态缓存 |
-| `miniprogram/`、`project.config.json` | 微信小程序及开发者工具配置 |
 | `migrations/`、`alembic.ini` | 数据库版本迁移 |
 | `Dockerfile`、`docker-compose.yml`、`.github/workflows/ci.yml` | 容器和持续集成 |
 | `tests/`、`pyproject.toml`、`requirements.txt` | 测试、项目配置和依赖 |
-| `需求规格说明书-基于AI销量预测的智慧食堂点餐系统.docx` | 原始需求规格说明书 |
+| `需求规格说明书-基于AI销量预测的智慧食堂点餐系统.docx` | 原始需求规格说明书（历史文档；客户端范围以本 README 为准） |
 
 ```sh
 python -m pytest -q
-node --test tests/miniprogram.test.cjs
+node --test tests/web.test.mjs
 ```
 
-后端测试使用独立临时 SQLite 数据库，覆盖下单并发、核销、退款、模型、对账、会话、权限与任务互斥。Node 测试使用微信接口桩，验证环境、购物车和订单请求契约。发布前需在目标 PostgreSQL、微信真机、真实商户沙箱和实际部署网络下分别联调。
+后端测试使用独立临时 SQLite 数据库，覆盖下单并发、核销、退款、模型、对账、会话、权限与任务互斥。Node 测试使用浏览器存储与 Fetch 模拟，验证 Web 购物车、同源 API 和订单请求契约。发布前需在目标 PostgreSQL、主流桌面浏览器、真实商户沙箱和实际部署网络下分别联调。

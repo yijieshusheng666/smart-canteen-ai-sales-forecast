@@ -1,4 +1,4 @@
-const VERSION = 'canteen-shell-1';
+const VERSION = 'canteen-shell-2';
 const paths = [
   '/',
   '/static/dishes.png',

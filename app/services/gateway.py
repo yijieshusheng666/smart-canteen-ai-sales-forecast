@@ -41,15 +41,13 @@ def checkout(data):
         },
     )
     url = response.get("checkout_url")
-    if isinstance(url, str) and url.startswith("https://") and urlsplit(url).hostname:
-        data["checkout_url"] = url
-    params = response.get("wx_payment")
-    if data["channel"] == "WECHAT" and isinstance(params, dict):
-        data["wx_payment"] = {
-            k: params.get(k) for k in ("timeStamp", "nonceStr", "package", "signType", "paySign")
-        }
-    if "checkout_url" not in data and "wx_payment" not in data:
-        raise BizError(50302, "渠道未提供有效支付参数", http_status=503)
+    try:
+        valid = isinstance(url, str) and urlsplit(url).scheme == "https" and bool(urlsplit(url).hostname)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise BizError(50302, "渠道未提供有效的网页支付地址", http_status=503)
+    data["checkout_url"] = url
 
 
 def refund(payment, amount):

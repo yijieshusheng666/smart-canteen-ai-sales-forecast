@@ -1,7 +1,0 @@
-{
-  "navigationBarTitleText": "今日点餐",
-  "usingComponents": {
-    "sheet": "/components/sheet/index",
-    "empty": "/components/empty/index"
-  }
-}

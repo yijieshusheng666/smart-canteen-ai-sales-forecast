@@ -1,7 +1,7 @@
 import { desk, photo, message, panel, bar, line, total } from '../layout.js';
 import { saveTicket, offlineView } from '../offline.js';
 import { api } from '../api.js';
-import { state, clearCart } from '../state.js';
+import { state, clearCart, changeCart } from '../state.js';
 import {
   icon,
   esc,
@@ -226,19 +226,8 @@ function openDishDetail(item) {
 }
 
 function addToCart(menu, item, delta) {
-  if (state.cartMenuId !== menu.id) clearCart();
-  state.cartMenuId = menu.id;
-  const row = state.cart.find((r) => r.id === item.id);
-  const qty = (row?.qty || 0) + delta;
-  const all = total(
-    state.cart.filter((r) => r.dishId === item.dish_id),
-    (i) => i.qty,
-  );
-  if (delta > 0 && all >= menu.max_qty) return toast(`单品限购 ${menu.max_qty} 份`, 'warn');
-  if (qty > item.remaining) return toast('超过剩余份数', 'warn');
-  if (qty <= 0) state.cart = state.cart.filter((r) => r !== row);
-  else if (row) row.qty = qty;
-  else state.cart.push({ ...item, menuId: menu.id, dishId: item.dish_id, qty });
+  const result = changeCart(menu, item, delta);
+  if (!result.ok) return toast(result.message, 'warn');
   renderMenuStage();
 }
 

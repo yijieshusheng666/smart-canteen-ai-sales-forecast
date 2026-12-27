@@ -20,6 +20,6 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m alembic upgrade head && python -m alembic check
       - run: python -m pytest -q
-      - run: find web miniprogram -name '*.js' -print0 | xargs -0 -n1 node --check
-      - run: node --test tests/miniprogram.test.cjs
+      - run: find web -name '*.js' -print0 | xargs -0 -n1 node --check
+      - run: node --test tests/web.test.mjs
       - run: docker build -t canteen-ci .

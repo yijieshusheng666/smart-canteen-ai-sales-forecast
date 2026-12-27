@@ -1,6 +1,0 @@
-<view class="empty">
-  <image class="empty-icon" src="{{iconPath}}" mode="aspectFit" />
-  <text class="empty-title">{{title}}</text>
-  <text class="empty-sub" wx:if="{{sub}}">{{sub}}</text>
-  <view class="empty-action" wx:if="{{action}}" bindtap="onAction">{{action}}</view>
-</view>

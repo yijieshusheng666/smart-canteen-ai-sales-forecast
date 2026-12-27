@@ -453,7 +453,7 @@ function renderShell() {
   document.getElementById('profile').onclick = () => {
     const modal = openModal({
       title: '当前账号',
-      body: `<b>${esc(state.user.nickname)} · ${esc(state.user.campus_uid)}</b><p>${esc(roleText())}</p><p>${demo ? '演示环境 · 校园卡和支付均为模拟' : '正式环境'}</p>`,
+      body: `<b>${esc(state.user.nickname)} · ${esc(state.user.campus_uid)}</b><p>${esc(roleText())}</p><p>手机号：${esc(state.user.phone_masked || '未绑定手机号')}</p><p>信用分：${esc(state.user.credit_score ?? '—')}</p><p>数据范围：${esc(state.user.canteen_id ? (state.canteens.find((c) => c.id === state.user.canteen_id)?.name || '所属食堂') : '平台数据范围')}</p><p>${demo ? '演示环境 · 校园卡和支付均为模拟' : '正式环境'}</p>`,
       footer: '<button class="btn" id="sign-out">退出登录</button>',
     });
     modal.root.querySelector('#sign-out').onclick = () => {
