@@ -149,16 +149,6 @@ const NAV = [
   },
 ];
 
-const ROLE_NAMES = {
-  DINER: '就餐者',
-  PREP: '备餐员',
-  CANTEEN_ADMIN: '食堂管理员',
-  STOREKEEPER: '库管采购员',
-  NUTRITIONIST: '营养师',
-  SYS_ADMIN: '系统管理员',
-  FORECAST_ENGINE: '预测引擎',
-};
-
 const app = document.getElementById('app');
 let routeBound = false;
 let idleTimer = null;
@@ -186,15 +176,6 @@ window.addEventListener('unhandledrejection', (e) => {
 /* ------------------------------------------------------------------ */
 /* 登录                                                                */
 /* ------------------------------------------------------------------ */
-const DEMO_ACCOUNTS = [
-  ['diner01', '就餐者 · 张同学'],
-  ['manager01', '食堂管理员'],
-  ['prep01', '备餐员 · 王师傅'],
-  ['store01', '库管采购员'],
-  ['nutri01', '营养师'],
-  ['sys01', '系统管理员'],
-];
-
 function renderLogin(message = '') {
   app.className = 'app-root';
   app.innerHTML = `
@@ -206,8 +187,6 @@ function renderLogin(message = '') {
             <strong>智膳 · SMART-CANTEEN</strong>
             <span>预测 · 预订 · 备餐 · 核销 · 复盘</span>
           </div>
-          <span class="spacer"></span>
-          <span class="login-tag">${state.environment.demo_mode ? '演示环境' : '智膳'}</span>
         </div>
         <div class="login-copy">
           <div class="eyebrow">AI SALES FORECASTING</div>
@@ -236,22 +215,6 @@ function renderLogin(message = '') {
             </div>
             <button class="btn btn-lg btn-block" id="login-btn" type="submit">登录</button>
           </form>
-          ${
-            state.environment.demo_mode
-              ? `<div class="demo-accounts">
-            <h4>演示账号（密码均为 123456）</h4>
-            <div class="demo-grid">
-              ${DEMO_ACCOUNTS.map(
-                ([uid, label]) => `
-                <button type="button" class="demo-chip" data-uid="${esc(uid)}">
-                  <b>${esc(uid)}</b><span>${esc(label)}</span>
-                </button>`,
-              ).join('')}
-            </div>
-          </div>`
-              : ''
-          }
-          <div class="login-footnote">${state.environment.demo_mode ? '演示环境 · 支付与校园卡为模拟，不会扣款。' : '请使用管理员提供的账号登录。'}</div>
         </div>
       </section>
     </div>`;
@@ -280,13 +243,6 @@ function renderLogin(message = '') {
       setBusy(btn, false);
     }
   });
-  document.querySelectorAll('.demo-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      form.campus_uid.value = chip.dataset.uid;
-      form.password.value = '123456';
-      form.password.focus();
-    });
-  });
 }
 
 function renderBindPhone(user) {
@@ -296,8 +252,6 @@ function renderBindPhone(user) {
         <div class="login-brand">
           <div class="login-logo">智</div>
           <div class="login-brand-text"><strong>智膳 · SMART-CANTEEN</strong><span>账号安全</span></div>
-          <span class="spacer"></span>
-          <span class="login-tag">${state.environment.demo_mode ? '演示环境' : '智膳'}</span>
         </div>
         <div class="login-copy">
           <div class="eyebrow">PHONE BINDING</div>
@@ -377,12 +331,8 @@ function roleText() {
 }
 
 function renderShell() {
-  const allowed = allowedNav();
-  const showDemo = state.environment.demo_mode && DEMO_ACCOUNTS.some(([id]) => id === state.user.campus_uid);
-  const nav = showDemo
-    ? NAV.filter((n) => allowed.includes(n) || !['orders', 'sys-models', 'sys-audit'].includes(n.key))
-    : allowed;
-  if (!allowed.length) {
+  const nav = allowedNav();
+  if (!nav.length) {
     renderLogin('当前账号未授予任何业务角色，请联系系统管理员。');
     return;
   }
@@ -403,12 +353,11 @@ function renderShell() {
     'sys-audit',
   ];
   nav.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
-  const demo = state.environment.demo_mode;
   const scoped = state.user.canteen_id && !state.user.roles.includes('SYS_ADMIN');
   app.innerHTML = `<div class="console">
     <aside class="rail"><div class="identity"><img src="/static/mark.svg" alt=""><div><strong>智膳</strong>SMART-CANTEEN</div></div>
-    <nav>${nav.map((n) => `<a class="nav-item" href="#/${n.key}" data-key="${n.key}" ${allowed.includes(n) ? '' : 'data-switch title="切换演示账号"'}>${icon(n.icon)}${esc(n.label)}</a>`).join('')}</nav>
-    <footer><button id="logout-btn">${icon('shield')}${demo ? '演示环境' : '智膳'} · 退出登录 ${icon('logout')}</button></footer></aside>
+    <nav>${nav.map((n) => `<a class="nav-item" href="#/${n.key}" data-key="${n.key}">${icon(n.icon)}${esc(n.label)}</a>`).join('')}</nav>
+    <footer><button id="logout-btn">${icon('shield')}退出登录 ${icon('logout')}</button></footer></aside>
     <div class="console-main">
       <header class="mast"><b id="page-title"></b>
       <div class="scope"><div class="segments" id="meals">${['BREAKFAST', 'LUNCH', 'DINNER'].map((k, i) => `<button data-meal="${k}">${['早餐', '午餐', '晚餐'][i]}</button>`).join('')}</div>
@@ -418,42 +367,11 @@ function renderShell() {
       <button class="profile" id="profile">${icon('user')}${esc(roleText())}</button>
       </header><main id="view-root"></main>
     </div></div>`;
-  app.querySelectorAll('[data-switch]').forEach(
-    (link) =>
-      (link.onclick = async (event) => {
-        event.preventDefault();
-        const item = NAV.find((n) => n.key === link.dataset.key);
-        const account = {
-          DINER: 'diner01',
-          PREP: 'prep01',
-          CANTEEN_ADMIN: 'manager01',
-          STOREKEEPER: 'store01',
-          NUTRITIONIST: 'nutri01',
-          SYS_ADMIN: 'sys01',
-        }[item.roles[0]];
-        const confirmed = await confirmDialog({
-          title: '切换演示账号',
-          message: `此页面需要使用${ROLE_NAMES[item.roles[0]]}账号 ${account}。切换后会退出当前账号，未保存的内容将丢失。`,
-          confirmText: '切换账号',
-        });
-        if (!confirmed) return;
-        try {
-          const data = await api.post('/api/auth/login', { campus_uid: account, password: '123456' });
-          await api.post('/api/auth/logout');
-          clearTokens();
-          setTokens(data.access_token, data.refresh_token);
-          history.replaceState(null, '', link.hash);
-          location.reload();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      }),
-  );
   document.getElementById('logout-btn').onclick = () => doLogout(true);
   document.getElementById('profile').onclick = () => {
     const modal = openModal({
       title: '当前账号',
-      body: `<b>${esc(state.user.nickname)} · ${esc(state.user.campus_uid)}</b><p>${esc(roleText())}</p><p>手机号：${esc(state.user.phone_masked || '未绑定手机号')}</p><p>信用分：${esc(state.user.credit_score ?? '—')}</p><p>数据范围：${esc(state.user.canteen_id ? (state.canteens.find((c) => c.id === state.user.canteen_id)?.name || '所属食堂') : '平台数据范围')}</p><p>${demo ? '演示环境 · 校园卡和支付均为模拟' : '正式环境'}</p>`,
+      body: `<b>${esc(state.user.nickname)} · ${esc(state.user.campus_uid)}</b><p>${esc(roleText())}</p><p>手机号：${esc(state.user.phone_masked || '未绑定手机号')}</p><p>信用分：${esc(state.user.credit_score ?? '—')}</p><p>数据范围：${esc(state.user.canteen_id ? (state.canteens.find((c) => c.id === state.user.canteen_id)?.name || '所属食堂') : '平台数据范围')}</p>`,
       footer: '<button class="btn" id="sign-out">退出登录</button>',
     });
     modal.root.querySelector('#sign-out').onclick = () => {
@@ -469,7 +387,6 @@ function renderShell() {
         .filter((o) => ['PAID', 'READY', 'UNPAID', 'PREPARING'].includes(o.status))
         .map((o) => o.pickup_slot + ' · ' + o.notice);
     }
-    if (demo) notes.push('演示环境 · 支付和校园卡均为模拟');
     openModal({ title: '通知', body: notes.map((n) => `<p>${esc(n)}</p>`).join('') || '暂无新通知' });
   };
   document.getElementById('meals').onclick = (e) => {

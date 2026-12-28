@@ -94,7 +94,7 @@ async function loadMenus() {
   ];
   const status = { RUNNING: '执行中', QUEUED: '等待执行', FAILED: '失败', SUCCESS: '已完成' };
   const job = jobs.jobs[0];
-  const side = `<div class="chips"><span class="tag-sm">${esc(wx.condition)} ${wx.temp_high ?? ''}${wx.temp_high != null ? '℃' : ''} ${wx.source === 'mock' ? '· 模拟' : ''}</span><span class="tag-sm">校历 · ${info.calendar.is_holiday ? '节假日' : info.calendar.is_exam_week ? '考试周' : '教学周'}</span></div>
+  const side = `<div class="chips"><span class="tag-sm">${esc(wx.condition)} ${wx.temp_high ?? ''}${wx.temp_high != null ? '℃' : ''}</span><span class="tag-sm">校历 · ${info.calendar.is_holiday ? '节假日' : info.calendar.is_exam_week ? '考试周' : '教学周'}</span></div>
     <hr class="rule"><h3>${weights.length ? '特征权重 · 验证集置换' : '样本覆盖情况'}</h3>
     ${weights.length ? weights.map(([name, n]) => `<div class="mt-12">${line(esc(name), pct(n))}${bar(100 * n)}</div>`).join('') : levels.map(([name, n]) => `<div class="mt-12">${line(name, n + ' 道')}${bar((100 * n) / units.length)}</div>`).join('')}
     <hr class="rule"><b>算法模型</b><p class="small mt-8">HistGradientBoosting · ${info.version ? '已就绪' : '暂用规则'}</p><small class="muted">${esc(info.version || '暂无可用模型')}</small>
@@ -237,7 +237,7 @@ async function runForecast(fallback, btn) {
   if (fallback) {
     const ok = await confirmDialog({
       title: '规则兜底预测',
-      message: '将模拟模型服务不可用，使用「近四周同星期均值」规则生成建议，并标注为兜底结果。是否继续？',
+      message: '本次将使用「近四周同星期均值」规则生成建议，并标注为兜底结果。是否继续？',
       confirmText: '运行兜底',
     });
     if (!ok) return;

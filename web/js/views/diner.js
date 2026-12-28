@@ -147,7 +147,7 @@ function renderMenuStage() {
   ${count ? `<input class="input mt-16" id="note" maxlength="128" placeholder="订单备注（选填）" value="${esc(local.note)}">` : ''}`;
   const foot = `${line('小计', money(sum))}${line('打包费', money(0))}<hr class="rule">
     <div class="spread money-total">合计 <b>${money(sum)}</b></div><button class="btn btn-block" id="checkout-btn" ${count && local.slot ? '' : 'disabled'}>确认预订并支付　${money(sum)}</button>
-    <small>${state.environment.demo_mode ? '演示支付 · 不会真实扣款' : '请在截单前完成支付'}</small>`;
+    ${state.environment.demo_mode ? '' : '<small>请在截单前完成支付</small>'}`;
   stage.innerHTML =
     desk(
       [
@@ -304,7 +304,7 @@ export function openPaymentModal(order, ctx, onDone) {
           )
           .join('')}
       </div>
-      <p class="tiny muted mt-16">${state.environment.demo_mode ? '演示环境 · 模拟支付与校园卡，不会真实扣款。' : '付款后请回到订单页确认支付状态。'}</p>`,
+      ${state.environment.demo_mode ? '' : '<p class="tiny muted mt-16">付款后请回到订单页确认支付状态。</p>'}`,
     footer: `<button class="btn btn-ghost" data-act="later">稍后支付</button>`,
     onClose: () => {
       if (payTimer) {

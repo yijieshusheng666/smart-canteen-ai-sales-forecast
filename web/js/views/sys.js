@@ -44,8 +44,6 @@ export async function renderSysUsers(root, ctx) {
   const active = models.versions.find((v) => v.version === models.active[ctx.state.canteenId]);
   stUsers.canteens = ctx.state.canteens;
   const config = `<form id="rule-form">
-    ${line('演示模式', `<input class="switch" type="checkbox" disabled ${health.demo_mode ? 'checked' : ''} aria-label="演示环境">`)}
-    <small class="muted">DEMO_MODE · 由部署环境控制</small>
     ${line('自动对账 · ' + esc(health.settle_time), `<input class="switch" type="checkbox" name="auto_settle" aria-label="自动对账" ${rules.auto_settle ? 'checked' : ''}>`)}
     <hr class="rule">
     ${[
